@@ -1,286 +1,535 @@
-/*
-SQLyog Community v13.1.6 (64 bit)
-MySQL - 8.2.0 : Database - hhzx_blog
-*********************************************************************
-*/
+-- Hhzx Blog 0.3 schema (MySQL 8.0+ / MariaDB 10.6+)
+-- Fresh install is schema + base roles/permissions/settings only. No default admin or demo accounts.
+-- After importing, open the web UI and complete the first-install setup wizard, or run `cargo run --bin seed_demo` explicitly for demo data.
 
-/*!40101 SET NAMES utf8 */;
-
-/*!40101 SET SQL_MODE=''*/;
-
-/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;
-/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
-/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
-/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;
-CREATE DATABASE /*!32312 IF NOT EXISTS*/`hhzx_blog` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */;
-
+CREATE DATABASE IF NOT EXISTS `hhzx_blog`
+  DEFAULT CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
 USE `hhzx_blog`;
 
-/*Table structure for table `article` */
+SET NAMES utf8mb4;
+SET FOREIGN_KEY_CHECKS = 0;
 
-DROP TABLE IF EXISTS `article`;
-
-CREATE TABLE `article` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '文章ID，自增主键',
-  `user_id` bigint DEFAULT NULL COMMENT '用户ID，外键引用user表，表示该文章的作者',
-  `category_id` bigint DEFAULT NULL COMMENT '分类id',
-  `article_tags` varchar(255) DEFAULT NULL COMMENT '所有标签',
-  `title` varchar(255) NOT NULL COMMENT '文章标题，不能为空',
-  `cover` varchar(255) DEFAULT NULL COMMENT '封面',
-  `router` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL COMMENT '导向路由',
-  `markdown` text CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci COMMENT '文章内容，Markdown格式，不能为空',
-  `html` text CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci COMMENT '文章内容，HTML格式，不能为空',
-  `publish_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '发布时间，默认当前时间',
-  `update_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间，默认当前时间',
-  `status` tinyint(1) NOT NULL COMMENT '文章状态（0: 草稿，1: 已发布，2：审核），不能为空',
-  `views` bigint DEFAULT '0' COMMENT '浏览量，默认为0',
-  `likes` bigint DEFAULT '0' COMMENT '点赞数，默认为0',
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=29 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `article` */
-
-insert  into `article`(`id`,`user_id`,`category_id`,`article_tags`,`title`,`cover`,`router`,`markdown`,`html`,`publish_time`,`update_time`,`status`,`views`,`likes`) values 
-(28,0,14,'测试,生活,代码,rust,vue,axum','文本编辑器测试',NULL,NULL,'## ? md-editor-v3\n\nMarkdown Editor for Vue3, developed in jsx and typescript, support different themes、beautify content by prettier.\n\n### ? Base\n\n**bold**, <u>underline</u>, _italic_, ~~line-through~~, superscript<sup>26</sup>, subscript<sub>1</sub>, `inline code`, [link](https://github.com/imzbf)\n\n> quote: I Have a Dream\n\n1. So even though we face the difficulties of today and tomorrow, I still have a dream.\n2. It is a dream deeply rooted in the American dream.\n3. I have a dream that one day this nation will rise up.\n\n- [ ] Friday\n- [ ] Saturday\n- [x] Sunday\n\n![Picture](https://imzbf.github.io/md-editor-rt/imgs/mark_emoji.gif)\n\n## ? Code\n\n```vue\n<template>\n  <MdEditor v-model=\"text\" />\n</template>\n\n<script setup>\nimport { ref } from \'vue\';\nimport { MdEditor } from \'md-editor-v3\';\nimport \'md-editor-v3/lib/style.css\';\n\nconst text = ref(\'Hello Editor!\');\n</script>\n```\n\n## ? Text\n\nThe Old Man and the Sea served to reinvigorate Hemingway\'s literary reputation and prompted a reexamination of his entire body of work.\n\n## ? Table\n\n| nickname | from             |\n| -------- | ---------------- |\n| zhijian  | ChongQing, China |\n\n## ? Formula\n\nInline: $x+y^{2x}$\n\n$$\n\\sqrt[3]{x}\n$$\n\n## ? Diagram\n\n```mermaid\nflowchart TD\n  Start --> Stop\n```\n\n## ? Alert\n\n!!! note Supported Types\n\nnote、abstract、info、tip、success、question、warning、failure、danger、bug、example、quote、hint、caution、error、attention\n\n!!!\n\n## ☘️ em...\n',NULL,'2024-05-08 18:48:48','2024-05-08 18:48:48',0,2,0);
-
-/*Table structure for table `article_tags` */
-
+DROP TABLE IF EXISTS `article_likes`;
+DROP TABLE IF EXISTS `article_revisions`;
 DROP TABLE IF EXISTS `article_tags`;
-
-CREATE TABLE `article_tags` (
-  `id` bigint NOT NULL AUTO_INCREMENT,
-  `article_id` bigint NOT NULL COMMENT '文章ID',
-  `tag_id` bigint NOT NULL COMMENT '标签ID',
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `article_tags` */
-
-/*Table structure for table `category` */
-
-DROP TABLE IF EXISTS `category`;
-
-CREATE TABLE `category` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '分类ID，自增主键',
-  `category_name` varchar(50) NOT NULL COMMENT '分类名，不能为空',
-  `ioc` varchar(50) DEFAULT NULL COMMENT '图标',
-  `create_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间，默认当前时间',
-  `update_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间，默认当前时间',
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=16 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `category` */
-
-insert  into `category`(`id`,`category_name`,`ioc`,`create_time`,`update_time`) values 
-(13,'默认',NULL,'2024-04-29 13:37:37','2024-04-29 13:37:37'),
-(14,'代码',NULL,'2024-04-30 22:41:46','2024-04-30 22:41:46'),
-(15,'生活',NULL,'2024-04-30 22:41:52','2024-04-30 22:41:52');
-
-/*Table structure for table `comment` */
-
 DROP TABLE IF EXISTS `comment`;
-
-CREATE TABLE `comment` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '评论ID，自增主键',
-  `comment_id` bigint DEFAULT NULL COMMENT '父留言id',
-  `article_id` bigint NOT NULL COMMENT '文章ID，外键引用article表，表示该评论所属的文章',
-  `user_id` bigint DEFAULT NULL COMMENT '用户ID，外键引用user表，表示该评论的作者',
-  `qq` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci NOT NULL COMMENT 'qq号',
-  `web_url` varchar(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL COMMENT '网址',
-  `content` text NOT NULL COMMENT '评论内容，不能为空',
-  `create_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间，默认当前时间',
-  `update_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间，默认当前时间',
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=14 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `comment` */
-
-insert  into `comment`(`id`,`comment_id`,`article_id`,`user_id`,`qq`,`web_url`,`content`,`create_time`,`update_time`) values 
-(5,NULL,15,NULL,'2831828656','http://blog.hhzx.top','不错','2024-05-02 19:56:47','2024-05-02 19:56:47'),
-(6,5,15,NULL,'2831828656','http://blog.hhzx.top','666','2024-05-02 19:56:57','2024-05-02 19:56:57'),
-(7,NULL,26,NULL,'2831828656','/','你好','2024-05-05 09:21:47','2024-05-05 09:21:47'),
-(8,7,26,NULL,'3145323736','/','你好','2024-05-05 09:22:10','2024-05-05 09:22:10'),
-(9,NULL,26,NULL,'2831828656','/','测试','2024-05-06 22:58:04','2024-05-06 22:58:04'),
-(10,9,26,NULL,'2831828656','/','测试','2024-05-07 18:12:37','2024-05-07 18:12:37');
-
-/*Table structure for table `k_v` */
-
-DROP TABLE IF EXISTS `k_v`;
-
-CREATE TABLE `k_v` (
-  `id` bigint NOT NULL AUTO_INCREMENT,
-  `key` varchar(255) DEFAULT NULL,
-  `value` varchar(255) DEFAULT NULL,
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `k_v` */
-
-/*Table structure for table `permissions` */
-
-DROP TABLE IF EXISTS `permissions`;
-
-CREATE TABLE `permissions` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '权限ID',
-  `permission_name` varchar(255) NOT NULL COMMENT '权限名',
-  `description` varchar(255) DEFAULT NULL COMMENT '权限描述',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `permission_name` (`permission_name`)
-) ENGINE=InnoDB AUTO_INCREMENT=16 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `permissions` */
-
-insert  into `permissions`(`id`,`permission_name`,`description`) values 
-(0,'所有权限','*'),
-(7,'文章查看','/article/select'),
-(8,'标签查看','/tag/select'),
-(9,'评论查看','/comment/select'),
-(10,'评论添加','/comment/insert'),
-(11,'分类查看','/category/select'),
-(12,'文件上传','/file/upload'),
-(15,'文件下载/查看','/file/download');
-
-/*Table structure for table `roles` */
-
-DROP TABLE IF EXISTS `roles`;
-
-CREATE TABLE `roles` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '角色ID',
-  `role_name` varchar(255) NOT NULL COMMENT '角色名',
-  `description` varchar(255) DEFAULT NULL COMMENT '角色描述',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `role_name` (`role_name`)
-) ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `roles` */
-
-insert  into `roles`(`id`,`role_name`,`description`) values 
-(0,'管理员','最高权限'),
-(1,'游客','游览权限'),
-(2,'用户','拥有文章投稿权限');
-
-/*Table structure for table `roles_permissions` */
-
-DROP TABLE IF EXISTS `roles_permissions`;
-
-CREATE TABLE `roles_permissions` (
-  `id` bigint NOT NULL AUTO_INCREMENT,
-  `roles_id` bigint DEFAULT NULL COMMENT '角色id',
-  `permissions_id` bigint DEFAULT NULL COMMENT '权限id',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `roles_id` (`roles_id`,`permissions_id`)
-) ENGINE=InnoDB AUTO_INCREMENT=147 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `roles_permissions` */
-
-insert  into `roles_permissions`(`id`,`roles_id`,`permissions_id`) values 
-(0,0,0),
-(130,1,7),
-(131,1,8),
-(125,1,9),
-(129,1,10),
-(126,1,11),
-(128,1,12),
-(127,1,14),
-(141,2,7),
-(144,2,8),
-(145,2,9),
-(146,2,10),
-(142,2,11),
-(143,2,12),
-(138,4,7),
-(137,4,8),
-(132,4,9),
-(136,4,10),
-(133,4,11),
-(135,4,12);
-
-/*Table structure for table `tags` */
-
+DROP TABLE IF EXISTS `article`;
 DROP TABLE IF EXISTS `tags`;
-
-CREATE TABLE `tags` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '标签ID',
-  `tag_name` varchar(255) NOT NULL COMMENT '标签名',
-  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `tag_name` (`tag_name`)
-) ENGINE=InnoDB AUTO_INCREMENT=32 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `tags` */
-
-insert  into `tags`(`id`,`tag_name`,`created_at`,`updated_at`) values 
-(26,'测试','2024-05-08 18:48:48','2024-05-08 18:48:48'),
-(27,'生活','2024-05-08 18:48:48','2024-05-08 18:48:48'),
-(28,'代码','2024-05-08 18:48:48','2024-05-08 18:48:48'),
-(29,'rust','2024-05-08 18:48:48','2024-05-08 18:48:48'),
-(30,'vue','2024-05-08 18:48:48','2024-05-08 18:48:48'),
-(31,'axum','2024-05-08 18:48:48','2024-05-08 18:48:48');
-
-/*Table structure for table `timeline` */
-
+DROP TABLE IF EXISTS `category`;
 DROP TABLE IF EXISTS `timeline`;
-
-CREATE TABLE `timeline` (
-  `id` bigint NOT NULL AUTO_INCREMENT,
-  `type` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL,
-  `title` varchar(50) NOT NULL,
-  `content` varchar(255) DEFAULT NULL,
-  `time` timestamp NULL DEFAULT NULL,
-  PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-
-/*Data for the table `timeline` */
-
-insert  into `timeline`(`id`,`type`,`title`,`content`,`time`) values 
-(6,'info','博客程序前端架构编写',NULL,'2024-05-01 17:55:40'),
-(7,'success','博客程序基本功能实现',NULL,'2024-05-07 17:55:40'),
-(8,'warning','自定义界面功能暂停开发',NULL,'2024-05-08 17:55:40'),
-(9,'error','暂未论文编写','痛苦','2024-05-09 17:55:40');
-
-/*Table structure for table `user` */
-
+DROP TABLE IF EXISTS `k_v`;
+DROP TABLE IF EXISTS `roles_permissions`;
+DROP TABLE IF EXISTS `user_roles`;
+DROP TABLE IF EXISTS `permissions`;
+DROP TABLE IF EXISTS `roles`;
 DROP TABLE IF EXISTS `user`;
+DROP TABLE IF EXISTS `media`;
+DROP TABLE IF EXISTS `notifications`;
+DROP TABLE IF EXISTS `email_tokens`;
+DROP TABLE IF EXISTS `subscribers`;
+DROP TABLE IF EXISTS `email_outbox`;
+DROP TABLE IF EXISTS `audit_logs`;
+DROP TABLE IF EXISTS `mailboxes`;
+DROP TABLE IF EXISTS `mail_messages`;
+DROP TABLE IF EXISTS `daily_stats`;
+DROP TABLE IF EXISTS `seaql_migrations`;
+
+SET FOREIGN_KEY_CHECKS = 1;
 
 CREATE TABLE `user` (
-  `id` bigint NOT NULL AUTO_INCREMENT COMMENT '用户ID，自增主键',
-  `username` varchar(50) NOT NULL COMMENT '用户名，唯一且不能为空',
-  `password` varchar(255) NOT NULL COMMENT '密码，应进行加密存储',
-  `email` varchar(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT NULL COMMENT '邮箱，唯一且不能为空',
-  `nickname` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci DEFAULT '用户' COMMENT '昵称，不能为空',
-  `avatar` varchar(255) DEFAULT NULL COMMENT '头像，可为空',
-  `create_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间，默认当前时间',
-  `update_time` datetime DEFAULT CURRENT_TIMESTAMP COMMENT '更新时间，默认当前时间',
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `username` VARCHAR(50) NOT NULL,
+  `password` VARCHAR(255) NOT NULL,
+  `email` VARCHAR(100) DEFAULT NULL,
+  `nickname` VARCHAR(50) DEFAULT NULL,
+  `avatar` TEXT,
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `email_verified` TINYINT(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `username` (`username`),
-  UNIQUE KEY `email` (`email`)
-) ENGINE=InnoDB AUTO_INCREMENT=6 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+  UNIQUE KEY `uk_user_username` (`username`),
+  UNIQUE KEY `uk_user_email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户';
 
-/*Data for the table `user` */
+CREATE TABLE `roles` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `role_name` VARCHAR(255) NOT NULL,
+  `description` VARCHAR(255) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_roles_name` (`role_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='角色';
 
-insert  into `user`(`id`,`username`,`password`,`email`,`nickname`,`avatar`,`create_time`,`update_time`) values 
-(0,'hhzx','123456','2831828656@qq.com','hhzx','http://q1.qlogo.cn/g?b=qq&nk=2831828656&s=100','2024-04-27 18:08:29','2024-04-27 18:08:29'),
-(5,'user1','123123','123@qq.com','用户',NULL,'2024-05-04 22:03:07','2024-05-04 22:03:07');
-
-/*Table structure for table `user_roles` */
-
-DROP TABLE IF EXISTS `user_roles`;
+CREATE TABLE `permissions` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `permission_name` VARCHAR(255) NOT NULL,
+  `description` VARCHAR(255) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_permissions_name` (`permission_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='权限';
 
 CREATE TABLE `user_roles` (
-  `id` bigint NOT NULL AUTO_INCREMENT,
-  `user_id` bigint NOT NULL COMMENT '用户ID',
-  `role_id` bigint NOT NULL COMMENT '角色ID',
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT NOT NULL,
+  `role_id` BIGINT NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_user_roles_user` (`user_id`),
+  KEY `idx_user_roles_role` (`role_id`),
+  CONSTRAINT `fk_user_roles_user` FOREIGN KEY (`user_id`) REFERENCES `user` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_user_roles_role` FOREIGN KEY (`role_id`) REFERENCES `roles` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户角色关联';
+
+CREATE TABLE `roles_permissions` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `roles_id` BIGINT DEFAULT NULL,
+  `permissions_id` BIGINT DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_role_permission` (`roles_id`,`permissions_id`),
+  KEY `idx_rp_permission` (`permissions_id`),
+  CONSTRAINT `fk_rp_role` FOREIGN KEY (`roles_id`) REFERENCES `roles` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_rp_permission` FOREIGN KEY (`permissions_id`) REFERENCES `permissions` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='角色权限关联';
+
+CREATE TABLE `category` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `category_name` VARCHAR(50) NOT NULL,
+  `ioc` VARCHAR(50) DEFAULT NULL,
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_category_name` (`category_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章分类';
+
+CREATE TABLE `tags` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `tag_name` VARCHAR(255) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_tags_name` (`tag_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章标签';
+
+CREATE TABLE `article` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT DEFAULT NULL,
+  `category_id` BIGINT DEFAULT NULL,
+  `article_tags` VARCHAR(255) DEFAULT NULL,
+  `title` VARCHAR(255) NOT NULL,
+  `cover` TEXT,
+  `router` VARCHAR(255) DEFAULT NULL,
+  `markdown` MEDIUMTEXT,
+  `html` MEDIUMTEXT,
+  `publish_time` DATETIME DEFAULT NULL,
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `status` TINYINT NOT NULL DEFAULT 0 COMMENT '0 草稿，1 已发布，2 定时发布',
+  `views` BIGINT DEFAULT 0,
+  `likes` BIGINT DEFAULT 0,
+  `slug` VARCHAR(191) DEFAULT NULL,
+  `seo_title` VARCHAR(255) DEFAULT NULL,
+  `seo_description` VARCHAR(500) DEFAULT NULL,
+  `seo_keywords` VARCHAR(255) DEFAULT NULL,
+  `og_image` TEXT,
+  `canonical_url` TEXT,
+  `preview_token` VARCHAR(64) DEFAULT NULL,
+  `deleted_at` DATETIME DEFAULT NULL,
+  FULLTEXT KEY `ft_article_search` (`title`,`markdown`,`seo_title`,`seo_description`,`seo_keywords`) WITH PARSER ngram,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_article_slug` (`slug`),
+  UNIQUE KEY `ux_article_preview_token` (`preview_token`),
+  KEY `idx_article_user` (`user_id`),
+  KEY `idx_article_category` (`category_id`),
+  KEY `idx_article_status_publish` (`status`,`publish_time`),
+  KEY `idx_article_deleted` (`deleted_at`),
+  KEY `idx_article_feed` (`status`,`deleted_at`,`publish_time`),
+  KEY `idx_article_author_feed` (`user_id`,`deleted_at`,`update_time`),
+  CONSTRAINT `fk_article_user` FOREIGN KEY (`user_id`) REFERENCES `user` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_article_category` FOREIGN KEY (`category_id`) REFERENCES `category` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章';
+
+CREATE TABLE `article_tags` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `article_id` BIGINT NOT NULL,
+  `tag_id` BIGINT NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_article_tag` (`article_id`,`tag_id`),
+  KEY `idx_article_tags_tag` (`tag_id`),
+  CONSTRAINT `fk_article_tags_article` FOREIGN KEY (`article_id`) REFERENCES `article` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_article_tags_tag` FOREIGN KEY (`tag_id`) REFERENCES `tags` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章标签关联';
+
+CREATE TABLE `comment` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `comment_id` BIGINT DEFAULT NULL,
+  `article_id` BIGINT NOT NULL,
+  `user_id` BIGINT DEFAULT NULL,
+  `qq` VARCHAR(50) NOT NULL,
+  `web_url` VARCHAR(255) DEFAULT NULL,
+  `content` TEXT NOT NULL,
+  `create_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `update_time` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `status` TINYINT NOT NULL DEFAULT 1 COMMENT '0 待审核，1 已通过，2 已驳回',
+  `manage_token_hash` VARCHAR(64) DEFAULT NULL,
+  `ip` VARCHAR(64) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_comment_article` (`article_id`),
+  KEY `idx_comment_parent` (`comment_id`),
+  KEY `idx_comment_status` (`status`),
+  KEY `idx_comment_thread` (`article_id`,`status`,`comment_id`,`create_time`),
+  KEY `idx_comment_status_id` (`status`,`id`),
+  CONSTRAINT `fk_comment_article` FOREIGN KEY (`article_id`) REFERENCES `article` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_comment_parent` FOREIGN KEY (`comment_id`) REFERENCES `comment` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_comment_user` FOREIGN KEY (`user_id`) REFERENCES `user` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章评论';
+
+CREATE TABLE `timeline` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `type` VARCHAR(50) NOT NULL DEFAULT 'info',
+  `title` VARCHAR(80) NOT NULL,
+  `content` VARCHAR(300) DEFAULT NULL,
+  `time` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_timeline_time` (`time`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='站点时间线';
+
+CREATE TABLE `k_v` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `key` VARCHAR(255) DEFAULT NULL,
+  `value` TEXT,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uk_kv_key` (`key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='站点键值设置';
+
+CREATE TABLE `article_likes` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `article_id` BIGINT NOT NULL,
+  `visitor_key` VARCHAR(128) NOT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_article_like_visitor` (`article_id`,`visitor_key`),
+  CONSTRAINT `fk_like_article` FOREIGN KEY (`article_id`) REFERENCES `article` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章点赞去重';
+
+CREATE TABLE `article_revisions` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `article_id` BIGINT NOT NULL,
+  `editor_id` BIGINT DEFAULT NULL,
+  `title` VARCHAR(255) NOT NULL,
+  `markdown` MEDIUMTEXT NOT NULL,
+  `category_id` BIGINT DEFAULT NULL,
+  `tags` VARCHAR(1000) DEFAULT NULL,
+  `cover` TEXT,
+  `status` TINYINT NOT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_article_revisions_article` (`article_id`),
+  CONSTRAINT `fk_revision_article` FOREIGN KEY (`article_id`) REFERENCES `article` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章版本历史';
+
+CREATE TABLE `media` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `file_name` VARCHAR(255) NOT NULL,
+  `original_name` VARCHAR(255) NOT NULL,
+  `url` TEXT NOT NULL,
+  `thumbnail_url` TEXT,
+  `medium_url` TEXT,
+  `mime_type` VARCHAR(100) NOT NULL,
+  `size_bytes` BIGINT NOT NULL,
+  `width` INT NOT NULL,
+  `height` INT NOT NULL,
+  `uploaded_by` BIGINT DEFAULT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_media_uploaded_by` (`uploaded_by`),
+  KEY `idx_media_created_at` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='媒体库';
+
+CREATE TABLE `notifications` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT NOT NULL,
+  `kind` VARCHAR(40) NOT NULL,
+  `title` VARCHAR(255) NOT NULL,
+  `content` TEXT NOT NULL,
+  `link` VARCHAR(500) DEFAULT NULL,
+  `read_at` DATETIME DEFAULT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_notifications_user` (`user_id`)
+  ,KEY `idx_notifications_user_read` (`user_id`,`read_at`,`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='站内通知';
+
+CREATE TABLE `email_tokens` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT NOT NULL,
+  `email` VARCHAR(100) NOT NULL,
+  `token_hash` VARCHAR(64) NOT NULL,
+  `purpose` VARCHAR(20) NOT NULL,
+  `expires_at` DATETIME NOT NULL,
+  `used_at` DATETIME DEFAULT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_email_tokens_hash` (`token_hash`),
+  KEY `idx_email_tokens_user` (`user_id`)
+  ,KEY `idx_email_tokens_lookup` (`token_hash`,`purpose`,`used_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='邮箱验证/重置令牌';
+
+CREATE TABLE `subscribers` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `email` VARCHAR(100) NOT NULL,
+  `name` VARCHAR(80) DEFAULT NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'pending',
+  `confirm_token_hash` VARCHAR(64) DEFAULT NULL,
+  `unsubscribe_token_hash` VARCHAR(64) DEFAULT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  `confirmed_at` DATETIME DEFAULT NULL,
+  `unsubscribed_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_subscribers_email` (`email`)
+  ,KEY `idx_subscribers_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='邮件订阅者';
+
+CREATE TABLE `email_outbox` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `to_email` VARCHAR(255) NOT NULL,
+  `subject` VARCHAR(500) NOT NULL,
+  `body_text` TEXT NOT NULL,
+  `body_html` TEXT,
+  `status` VARCHAR(20) NOT NULL,
+  `error` TEXT,
+  `created_at` DATETIME DEFAULT NULL,
+  `attempts` INT NOT NULL DEFAULT 0,
+  `max_attempts` INT NOT NULL DEFAULT 5,
+  `next_attempt_at` DATETIME DEFAULT NULL,
+  `last_attempt_at` DATETIME DEFAULT NULL,
+  `bounced_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_email_outbox_created` (`created_at`),
+  KEY `idx_email_outbox_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='邮件发送记录/outbox';
+
+CREATE TABLE `mailboxes` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `address` VARCHAR(255) NOT NULL,
+  `local_part` VARCHAR(64) NOT NULL,
+  `domain` VARCHAR(253) NOT NULL,
+  `display_name` VARCHAR(80) DEFAULT NULL,
+  `user_id` BIGINT DEFAULT NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'active',
+  `source` VARCHAR(20) NOT NULL DEFAULT 'admin',
+  `notes` TEXT,
+  `created_at` DATETIME DEFAULT NULL,
+  `updated_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_mailboxes_address` (`address`),
+  UNIQUE KEY `ux_mailboxes_user_id` (`user_id`),
+  KEY `idx_mailboxes_status` (`status`),
+  KEY `idx_mailboxes_domain` (`domain`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='站内邮箱地址目录';
+
+CREATE TABLE `mail_messages` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `mailbox_id` BIGINT NOT NULL,
+  `message_id` VARCHAR(255) DEFAULT NULL,
+  `sender` VARCHAR(320) NOT NULL,
+  `from_name` VARCHAR(255) DEFAULT NULL,
+  `from_email` VARCHAR(320) NOT NULL,
+  `to_email` VARCHAR(255) NOT NULL,
+  `subject` VARCHAR(500) NOT NULL,
+  `preview` VARCHAR(500) NOT NULL,
+  `body_text` TEXT NOT NULL,
+  `body_html` TEXT,
+  `size_bytes` BIGINT NOT NULL DEFAULT 0,
+  `remote_addr` VARCHAR(64) DEFAULT NULL,
+  `read_at` DATETIME DEFAULT NULL,
+  `received_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_mail_messages_mailbox_time` (`mailbox_id`, `received_at`),
+  KEY `idx_mail_messages_mailbox_read` (`mailbox_id`, `read_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='站内邮箱收到的邮件';
+
+CREATE TABLE `notification_jobs` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `kind` VARCHAR(40) NOT NULL,
+  `payload` TEXT NOT NULL,
+  `dedup_key` VARCHAR(191) DEFAULT NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'pending',
+  `attempts` INT NOT NULL DEFAULT 0,
+  `max_attempts` INT NOT NULL DEFAULT 8,
+  `next_attempt_at` DATETIME DEFAULT NULL,
+  `last_error` TEXT,
+  `created_at` DATETIME DEFAULT NULL,
+  `updated_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_notification_jobs_dedup` (`dedup_key`),
+  KEY `idx_notification_jobs_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='持久化通知任务队列';
+
+CREATE TABLE `sync_targets` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `name` VARCHAR(100) NOT NULL,
+  `platform` VARCHAR(30) NOT NULL,
+  `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `config` TEXT NOT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  `updated_at` DATETIME DEFAULT NULL,
   PRIMARY KEY (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章多平台同步目标';
 
-/*Data for the table `user_roles` */
+CREATE TABLE `sync_logs` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `article_id` BIGINT NOT NULL,
+  `target_id` BIGINT NOT NULL,
+  `target_name` VARCHAR(100) NOT NULL,
+  `platform` VARCHAR(30) NOT NULL,
+  `article_version` VARCHAR(100) NOT NULL,
+  `status` VARCHAR(20) NOT NULL DEFAULT 'pending',
+  `attempts` INT NOT NULL DEFAULT 0,
+  `http_status` INT DEFAULT NULL,
+  `remote_id` VARCHAR(255) DEFAULT NULL,
+  `remote_url` TEXT,
+  `detail` TEXT,
+  `created_at` DATETIME DEFAULT NULL,
+  `updated_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_sync_logs_article` (`article_id`),
+  KEY `idx_sync_logs_target` (`target_id`),
+  KEY `idx_sync_logs_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='多平台同步日志';
 
-insert  into `user_roles`(`id`,`user_id`,`role_id`) values 
-(1,0,0),
-(2,5,2);
+CREATE TABLE `audit_logs` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `user_id` BIGINT DEFAULT NULL,
+  `username` VARCHAR(80) DEFAULT NULL,
+  `action` VARCHAR(160) NOT NULL,
+  `resource_type` VARCHAR(40) DEFAULT NULL,
+  `resource_id` VARCHAR(80) DEFAULT NULL,
+  `detail` TEXT,
+  `ip` VARCHAR(64) DEFAULT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_audit_logs_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='后台操作审计';
 
-/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
-/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
-/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;
-/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
+CREATE TABLE `seo_push_logs` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `article_id` BIGINT NOT NULL,
+  `article_title` VARCHAR(255) NOT NULL,
+  `channel` VARCHAR(40) NOT NULL,
+  `url` VARCHAR(1000) NOT NULL,
+  `status` VARCHAR(20) NOT NULL,
+  `http_status` INT DEFAULT NULL,
+  `message` TEXT,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_seo_push_article` (`article_id`,`created_at`),
+  KEY `idx_seo_push_channel` (`channel`,`status`,`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='搜索引擎自动推送记录';
+
+CREATE TABLE `article_slug_history` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `article_id` BIGINT NOT NULL,
+  `slug` VARCHAR(191) NOT NULL,
+  `created_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_slug_history_slug` (`slug`),
+  KEY `idx_slug_history_article` (`article_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章历史 slug（用于 301 重定向）';
+
+CREATE TABLE `seo_push_settings` (
+  `id` BIGINT NOT NULL,
+  `auto_submit` TINYINT(1) NOT NULL DEFAULT 1,
+  `indexnow_enabled` TINYINT(1) NOT NULL DEFAULT 1,
+  `indexnow_key` VARCHAR(191) NOT NULL,
+  `indexnow_endpoint` VARCHAR(500) NOT NULL,
+  `indexnow_key_location` VARCHAR(500) NOT NULL,
+  `baidu_token` VARCHAR(255) DEFAULT NULL,
+  `baidu_site` VARCHAR(255) NOT NULL,
+  `baidu_endpoint` VARCHAR(500) NOT NULL,
+  `bing_api_key` VARCHAR(255) DEFAULT NULL,
+  `bing_site_url` VARCHAR(500) DEFAULT NULL,
+  `google_service_account_json` TEXT,
+  `google_site_url` VARCHAR(500) DEFAULT NULL,
+  `timeout_secs` INT NOT NULL DEFAULT 8,
+  `updated_at` DATETIME DEFAULT NULL,
+  `updated_by` BIGINT DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='SEO 推送运行时配置（后台可热更新）';
+
+CREATE TABLE `article_index_checks` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `article_id` BIGINT NOT NULL,
+  `engine` VARCHAR(40) NOT NULL,
+  `status` VARCHAR(20) NOT NULL,
+  `http_status` INT DEFAULT NULL,
+  `detail` TEXT,
+  `checked_at` DATETIME DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_index_check_engine` (`article_id`,`engine`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文章搜索引擎收录检查结果';
+
+CREATE TABLE `daily_stats` (
+  `id` BIGINT NOT NULL AUTO_INCREMENT,
+  `stat_date` VARCHAR(10) NOT NULL,
+  `views` BIGINT NOT NULL DEFAULT 0,
+  `likes` BIGINT NOT NULL DEFAULT 0,
+  `articles` BIGINT NOT NULL DEFAULT 0,
+  `comments` BIGINT NOT NULL DEFAULT 0,
+  `users` BIGINT NOT NULL DEFAULT 0,
+  `subscribers` BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `ux_daily_stats_date` (`stat_date`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='每日趋势统计';
+
+-- ---------------------------------------------------------------------------
+-- Base data: roles, permissions and default settings only
+-- ---------------------------------------------------------------------------
+
+INSERT INTO `roles` (`id`, `role_name`, `description`) VALUES
+  (1, '管理员', '站点管理员，拥有全部权限'),
+  (2, '用户', '注册用户，可发布和管理自己的文章');
+
+INSERT INTO `permissions` (`id`, `permission_name`, `description`) VALUES
+  (1, '*', '拥有全部权限'),
+  (2, 'dashboard:view', '访问后台仪表盘'),
+  (3, 'article:write', '发布和管理自己的文章'),
+  (4, 'article:manage', '管理全部文章'),
+  (5, 'category:manage', '管理分类'),
+  (6, 'tag:manage', '管理标签'),
+  (7, 'comment:manage', '管理评论'),
+  (8, 'user:manage', '管理用户'),
+  (9, 'role:manage', '管理角色与权限'),
+  (10, 'timeline:manage', '管理站点时间线'),
+  (11, 'settings:manage', '管理站点设置'),
+  (12, 'file:upload', '上传图片文件'),
+  (13, 'audit:view', '查看审计日志'),
+  (14, 'mailbox:manage', '管理邮箱地址与分配设置'),
+  (15, 'control:manage', '通过统一控制 API 调整站点功能与执行运维动作'),
+  (16, 'media:manage', '管理全部媒体并执行孤立媒体清理');
+
+INSERT INTO `roles_permissions` (`roles_id`, `permissions_id`) VALUES
+  (1, 1),
+  (2, 2), (2, 3), (2, 12);
+
+INSERT INTO `category` (`id`, `category_name`, `ioc`, `create_time`, `update_time`) VALUES
+  (1, '默认', '🌱', NOW(), NOW()),
+  (2, '代码', '⌨️', NOW(), NOW()),
+  (3, '生活', '☕', NOW(), NOW());
+
+INSERT INTO `k_v` (`key`, `value`) VALUES
+  ('site_name', 'Hhzx Blog'),
+  ('site_description', '记录代码与生活，也记录一个毕业设计的成长。'),
+  ('hero_badge', 'A PERSONAL BLOG · SINCE 2024'),
+  ('hero_title', 'Hello world'),
+  ('hero_quote', '无根树，花正幽，贪恋荣华谁肯休。\n浮生事，苦海舟，荡去飘来不自由。'),
+  ('hero_description', '记录代码与生活，也记录一个毕业设计的成长。'),
+  ('hero_button_text', '开始阅读'),
+  ('hero_background_image', ''),
+  ('hero_left_image', ''),
+  ('hero_right_image', ''),
+  ('author_name', 'Hhzx'),
+  ('author_avatar', ''),
+  ('author_bio', '一个正在把毕业设计认真做完的开发者。'),
+  ('footer_text', 'Hhzx Blog · 用文字记录成长'),
+  ('footer_html', ''),
+  ('icp', ''),
+  ('comment_require_approval', 'false'),
+  ('theme_color', '#d6a01c');

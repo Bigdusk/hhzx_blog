@@ -1,18 +1,25 @@
-import './assets/main.css'
-
 import { createApp } from 'vue'
-import { createPinia } from 'pinia'
+import 'vfonts/Lato.css'
+import 'vfonts/FiraCode.css'
+import './assets/main.css'
 
 import App from './App.vue'
 import router from './router'
-// 通用字体
-import 'vfonts/Lato.css'
-// 等宽字体
-import 'vfonts/FiraCode.css'
+import { pinia } from './stores'
+import { useAuthStore } from './stores/auth'
+import { setUnauthorizedHandler } from './api/http'
 
 const app = createApp(App)
-
-app.use(createPinia())
+app.use(pinia)
 app.use(router)
+
+const auth = useAuthStore(pinia)
+setUnauthorizedHandler(() => {
+  auth.clearSession()
+  const current = router.currentRoute.value
+  if (current.meta.requiresAuth) {
+    router.replace({ path: '/login', query: { redirect: current.fullPath } })
+  }
+})
 
 app.mount('#app')

@@ -14,9 +14,11 @@ pub struct Model {
     #[sea_orm(unique)]
     pub email: Option<String>,
     pub nickname: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
     pub avatar: Option<String>,
     pub create_time: Option<DateTime>,
     pub update_time: Option<DateTime>,
+    pub email_verified: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

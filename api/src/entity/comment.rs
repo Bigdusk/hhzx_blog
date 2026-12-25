@@ -17,6 +17,9 @@ pub struct Model {
     pub content: String,
     pub create_time: Option<DateTime>,
     pub update_time: Option<DateTime>,
+    pub status: i8,
+    pub manage_token_hash: Option<String>,
+    pub ip: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

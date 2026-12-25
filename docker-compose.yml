@@ -1,0 +1,122 @@
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在根目录 .env 中设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: hhzx_blog
+      MYSQL_USER: ${MYSQL_USER:-hhzx}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在根目录 .env 中设置 MYSQL_PASSWORD}
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./db/blog.sql:/docker-entrypoint-initdb.d/01-blog.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 25
+      start_period: 20s
+
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8888
+      DATABASE_URL: mysql://${MYSQL_USER:-hhzx}:${MYSQL_PASSWORD:?请在根目录 .env 中设置 MYSQL_PASSWORD}@mysql:3306/hhzx_blog
+      JWT_SECRET: ${JWT_SECRET:?请在根目录 .env 中设置至少 32 位的 JWT_SECRET}
+      JWT_TTL_HOURS: 72
+      # Open public fresh deployments should set a one-time SETUP_TOKEN before first start.
+      SETUP_TOKEN: ${SETUP_TOKEN:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080}
+      UPLOAD_DIR: /app/uploads
+      SPA_INDEX_FILE: /app/spa-index.html
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-5}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      COMMENT_CAPTCHA: ${COMMENT_CAPTCHA:-true}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: "${SMTP_FROM:-Hhzx Blog <no-reply@example.com>}"
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      # Inbound/mailbox policy is configured from the admin console and persisted in MySQL/k_v.
+      # Only container-internal wiring stays here.
+      INBOUND_SMTP_BIND: 0.0.0.0
+      INBOUND_SMTP_PORT: 2525
+      MTA_RUNTIME_FILE: /app/mta-runtime/runtime.json
+      SEO_AUTO_SUBMIT: ${SEO_AUTO_SUBMIT:-true}
+      INDEXNOW_ENABLED: ${INDEXNOW_ENABLED:-true}
+      INDEXNOW_KEY: ${INDEXNOW_KEY:-}
+      BAIDU_PUSH_TOKEN: ${BAIDU_PUSH_TOKEN:-}
+      BAIDU_PUSH_SITE: ${BAIDU_PUSH_SITE:-}
+      SEO_PUSH_TIMEOUT_SECS: ${SEO_PUSH_TIMEOUT_SECS:-8}
+      BING_WEBMASTER_API_KEY: ${BING_WEBMASTER_API_KEY:-}
+      BING_SITE_URL: ${BING_SITE_URL:-}
+      GOOGLE_SERVICE_ACCOUNT_JSON: ${GOOGLE_SERVICE_ACCOUNT_JSON:-}
+      GOOGLE_SITE_URL: ${GOOGLE_SITE_URL:-}
+      INDEX_CHECK_INTERVAL_HOURS: ${INDEX_CHECK_INTERVAL_HOURS:-24}
+      INDEX_CHECK_BATCH_SIZE: ${INDEX_CHECK_BATCH_SIZE:-20}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      BACKUP_REMOTE_URL: ${BACKUP_REMOTE_URL:-}
+      BACKUP_REMOTE_TOKEN: ${BACKUP_REMOTE_TOKEN:-}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      MEDIA_PUBLIC_URL: ${MEDIA_PUBLIC_URL:-}
+      RUST_LOG: hhzx_blog_api=info,tower_http=info
+    volumes:
+      - uploads:/app/uploads
+      - mta_runtime:/app/mta-runtime
+    depends_on:
+      mysql:
+        condition: service_healthy
+    expose:
+      - "8888"
+      - "2525"
+
+  # Public MX front door. All mail-facing settings (enabled, hostname, size/recipient/timeout
+  # limits, STARTTLS mode and certificate/key) are edited in the admin console and published by
+  # the API to the shared mta_runtime volume. Postfix renders and hot-reloads its configuration
+  # from that file, then relays accepted mail to api:2525 (Rust inbound SMTP + inbox storage).
+  postfix:
+    build:
+      context: ./ops/postfix
+    restart: unless-stopped
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_DB: hhzx_blog
+      MYSQL_USER: ${MYSQL_USER:-hhzx}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在根目录 .env 中设置 MYSQL_PASSWORD}
+      RELAY_HOST: api
+    ports:
+      - "25:25"
+    volumes:
+      - mta_runtime:/mta-runtime:ro
+      # TLS cert/key are normally uploaded in 后台 → 收信网关 and materialized here by the watcher.
+      - ./ops/postfix/tls:/etc/postfix/tls
+    depends_on:
+      mysql:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+  web:
+    build:
+      context: ./ui
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      - api
+
+volumes:
+  mysql_data:
+  uploads:
+  mta_runtime:

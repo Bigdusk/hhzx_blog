@@ -1,34 +1,26 @@
-use axum::Json;
-use axum::extract::State;
-use sea_orm::{DatabaseConnection, EntityTrait, PaginatorTrait};
-use serde_json::Value;
-use crate::entity::{article, category, tags};
-use crate::utils::result::ResultUtil;
+use axum::{Json, extract::State};
+use serde::Serialize;
 
-pub async fn index(
-    _db: State<DatabaseConnection>
-) -> Result<Json<Value>, String>{
-    Ok(ResultUtil::success("欢迎使用hhzx_blog系统"))
+use crate::{
+    error::AppResult,
+    response::{ApiResponse, success},
+    state::AppState,
+};
+
+#[derive(Serialize)]
+pub struct HealthResponse {
+    pub status: &'static str,
+    pub version: &'static str,
 }
 
-///获取后台主页信息
-pub async fn info_count(
-    State(db): State<DatabaseConnection>,
-) -> Json<Value>{
-    let article_count = article::Entity::find()
-        .count(&db)
-        .await
-        .unwrap();
+pub async fn index() -> Json<ApiResponse<&'static str>> {
+    success("Hhzx Blog API 正在运行")
+}
 
-    let category_count = category::Entity::find()
-        .count(&db)
-        .await
-        .unwrap();
-
-    let tags_count = tags::Entity::find()
-        .count(&db)
-        .await
-        .unwrap();
-
-    ResultUtil::success((article_count, category_count, tags_count))
+pub async fn health(State(state): State<AppState>) -> AppResult<Json<ApiResponse<HealthResponse>>> {
+    state.db.ping().await?;
+    Ok(success(HealthResponse {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+    }))
 }

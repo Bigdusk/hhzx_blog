@@ -12,6 +12,7 @@ pub struct Model {
     pub category_id: Option<i64>,
     pub article_tags: Option<String>,
     pub title: String,
+    #[sea_orm(column_type = "Text", nullable)]
     pub cover: Option<String>,
     pub router: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
@@ -23,6 +24,14 @@ pub struct Model {
     pub status: i8,
     pub views: Option<i64>,
     pub likes: Option<i64>,
+    pub slug: Option<String>,
+    pub seo_title: Option<String>,
+    pub seo_description: Option<String>,
+    pub seo_keywords: Option<String>,
+    pub og_image: Option<String>,
+    pub canonical_url: Option<String>,
+    pub preview_token: Option<String>,
+    pub deleted_at: Option<DateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

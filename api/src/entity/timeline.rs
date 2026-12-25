@@ -11,7 +11,7 @@ pub struct Model {
     pub r#type: String,
     pub title: String,
     pub content: Option<String>,
-    pub time: Option<DateTimeUtc>,
+    pub time: Option<DateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

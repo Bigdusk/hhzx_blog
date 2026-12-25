@@ -1,87 +1,78 @@
-use std::ops::Add;
-use axum::http::HeaderMap;
-use chrono::Local;
+use chrono::Utc;
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
-use jsonwebtoken::{encode, Algorithm, Header, EncodingKey, Validation, decode, DecodingKey, TokenData};
-use sea_orm::{DatabaseConnection, EntityTrait};
-use crate::entity::user;
+use sha2::{Digest, Sha256};
 
-///token加密密钥
-pub const KEY: &[u8] = b"secret";
-#[derive(Debug, Serialize, Deserialize)]
+use crate::error::{AppError, AppResult};
+
+const ISSUER: &str = "hhzx_blog";
+const AUDIENCE: &str = "hhzx_blog_web";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
-    sub: String,
-    company: String,
-    exp: i64,
-    user_id: i64
+    pub sub: String,
+    pub iss: String,
+    pub aud: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub uid: i64,
+    pub username: String,
+    /// Fingerprint of the current password hash. Changing or resetting the password changes the
+    /// stored hash, which immediately invalidates every token issued for an older hash.
+    pub pwd: String,
 }
 
 impl Claims {
-    fn new(sub: String,
-           company: String,
-           exp: i64,
-           user_id: i64
-    ) -> Self{
-        Self {sub, company, exp, user_id}
-    }
-    ///获取存放的用户id
-    pub fn get_user_id(self) -> i64{
-        self.user_id
+    pub fn user_id(&self) -> AppResult<i64> {
+        self.sub
+            .parse::<i64>()
+            .map_err(|_| AppError::Unauthorized("登录凭证无效，请重新登录".to_string()))
     }
 }
 
-///根据用户id生成token
-pub fn create_token(user_id: i64) -> Result<String, Box<dyn std::error::Error>>{
-    //获取过期时间
-    let exp_time = Local::now()
-        .add(chrono::Duration::try_hours(2).expect("时间转换错误"))
-        .timestamp();
-    let claims = Claims::new("admin@hhzx.top".to_string(), "hhzx.top".to_string(), exp_time, user_id);
-    let header = Header::default();
-    let key = &EncodingKey::from_secret(KEY);
-    let token = encode(&header, &claims, key);
-    match token {
-        Ok(v) => {Ok(v)}
-        Err(_) => {Err(Box::from("创建token失败"))}
-    }
-}
-
-pub fn decode_token(token: &str) -> jsonwebtoken::errors::Result<TokenData<Claims>> {
-    let key = &DecodingKey::from_secret(KEY);
-    let validation = &Validation::new(Algorithm::HS256);
-    let token_message = decode::<Claims>(token, key, validation);
-
-    token_message
-}
-
-///根据请求头获取用户信息
-pub async  fn get_user_info(
-    header_map: &HeaderMap,
-    db: &DatabaseConnection
-) -> Result<user::Model, Box<dyn std::error::Error>>
-{
-    let token = header_map.get("authorization");
-    let token = match token {
-        None => {
-            return Err(Box::from("获取token失败"));
-        }
-        Some(r) => {
-            r
-        }
+pub fn create_token(
+    user_id: i64,
+    username: &str,
+    password_hash: &str,
+    secret: &str,
+    ttl_hours: i64,
+) -> AppResult<String> {
+    let now = Utc::now().timestamp();
+    let claims = Claims {
+        sub: user_id.to_string(),
+        iss: ISSUER.to_string(),
+        aud: AUDIENCE.to_string(),
+        iat: now,
+        exp: now + ttl_hours * 3600,
+        uid: user_id,
+        username: username.to_string(),
+        pwd: password_fingerprint(password_hash),
     };
-    let token = token.to_str()?;
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("invalid JWT secret: {error}")))?;
+    encode(&Header::new(Algorithm::HS256), &claims, &key)
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("failed to sign JWT: {error}")))
+}
 
-    let jwt_data = decode_token(token)?;
-    let user_id = jwt_data.claims.get_user_id();
+/// A non-reversible session binding derived from the already-salted password hash.
+pub fn password_fingerprint(password_hash: &str) -> String {
+    let digest = Sha256::digest(password_hash.as_bytes());
+    digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
-    let r = user::Entity::find_by_id(user_id).one(db).await?;
+pub fn decode_token(token: &str, secret: &str) -> AppResult<Claims> {
+    let key = DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|error| AppError::Internal(anyhow::anyhow!("invalid JWT secret: {error}")))?;
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.set_issuer(&[ISSUER]);
+    validation.set_audience(&[AUDIENCE]);
+    validation.leeway = 30;
 
-    match r {
-        None => {
-            Err(Box::from("没有该用户"))
-        }
-        Some(r) => {
-            Ok(r)
-        }
-    }
+    decode::<Claims>(token, &key, &validation)
+        .map(|data| data.claims)
+        .map_err(|_| AppError::Unauthorized("登录已过期或凭证无效，请重新登录".to_string()))
 }

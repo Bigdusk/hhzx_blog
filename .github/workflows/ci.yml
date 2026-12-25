@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run type-check
+      - run: npm run build-only
+
+  backend-sqlite:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: api
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  backend-mysql:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: hhzx_blog
+          MYSQL_USER: hhzx
+          MYSQL_PASSWORD: hhzx
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    defaults:
+      run:
+        working-directory: api
+    env:
+      DATABASE_URL: mysql://hhzx:hhzx@127.0.0.1:3306/hhzx_blog
+      JWT_SECRET: mysql-ci-secret-with-at-least-32-characters
+      PUBLIC_URL: http://127.0.0.1:8888
+      PORT: "8888"
+      HOST: 127.0.0.1
+      RUST_LOG: hhzx_blog_api=warn
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: api
+      - name: Apply migrations to MySQL
+        run: cargo run --locked --bin migrate
+      - name: Boot API and verify MySQL-backed health/setup endpoints
+        run: |
+          cargo run --locked --bin hhzx_blog_api >/tmp/api-mysql.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8888/api/health >/tmp/health.json; then break; fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          curl -fsS http://127.0.0.1:8888/api/setup/status
+          curl -fsS http://127.0.0.1:8888/metrics | grep hhzx_http_requests_total
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: api
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: ui
+      - run: npx playwright install --with-deps chromium
+        working-directory: ui
+      - name: Build API and seed SQLite demo database
+        working-directory: api
+        env:
+          DATABASE_URL: sqlite:///tmp/hhzx_e2e.db?mode=rwc
+          JWT_SECRET: e2e-secret-with-at-least-32-characters
+        run: |
+          cargo build --locked --bins
+          cargo run --locked --bin seed_demo
+      - name: Start API and Vite
+        env:
+          DATABASE_URL: sqlite:///tmp/hhzx_e2e.db?mode=rwc
+          JWT_SECRET: e2e-secret-with-at-least-32-characters
+          PUBLIC_URL: http://127.0.0.1:5173
+          SPA_INDEX_FILE: ${{ github.workspace }}/ui/dist/index.html
+          UPLOAD_DIR: /tmp/hhzx_e2e_uploads
+          COMMENT_CAPTCHA: "false"
+          SEO_AUTO_SUBMIT: "false"
+          INDEXNOW_ENABLED: "false"
+          RUST_LOG: hhzx_blog_api=warn
+        run: |
+          ./api/target/debug/hhzx_blog_api >/tmp/api-e2e.log 2>&1 &
+          (cd ui && npm run dev -- --host 127.0.0.1 >/tmp/ui-e2e.log 2>&1 &)
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5173/ >/dev/null && curl -fsS http://127.0.0.1:8888/api/health >/dev/null; then break; fi
+            sleep 1
+          done
+      - name: Run Playwright regression suite
+        working-directory: ui
+        env:
+          E2E_BASE_URL: http://127.0.0.1:5173
+          E2E_API_URL: http://127.0.0.1:8888
+        run: npm run e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-traces
+          path: ui/test-results

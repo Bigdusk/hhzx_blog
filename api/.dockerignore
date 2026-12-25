@@ -1,0 +1,9 @@
+target
+uploads
+.env
+*.db
+*.db-shm
+*.db-wal
+*.log
+tests
+self-signed-certs

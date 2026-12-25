@@ -1,13 +1,18 @@
-use std::fmt::Debug;
-use std::str::FromStr;
+use chrono::{DateTime, NaiveDateTime, Utc};
 
-///配置文件解析
-pub fn env_var<T: FromStr>(key: &str) -> T where <T as FromStr>::Err: Debug{
-    dotenv::var(key)
-        .expect(format!("配置文件字段读取失败:{key}").as_str())
-        .parse::<T>()
-        .expect(format!("配置文件字段解析失败:{key}").as_str())
+pub mod jwt;
+pub mod password;
+pub mod text;
+
+/// Current UTC time stored in database `DATETIME` columns.
+pub fn now() -> NaiveDateTime {
+    Utc::now().naive_utc()
 }
 
-pub mod result;
-pub mod jwt;
+/// Serialize `DATETIME` values as RFC 3339 UTC strings.
+pub fn format_datetime(value: Option<NaiveDateTime>) -> Option<String> {
+    value.map(|datetime| {
+        DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    })
+}

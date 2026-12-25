@@ -1,34 +1,33 @@
-workspace = { members = [ "src/bin/hhzx_log"] }
-
-[package]
-name = "api"
-version = "0.1.0"
-edition = "2021"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+﻿[package]
+name = "hhzx_blog_api"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Hhzx Blog REST API built with Axum, SeaORM and MySQL/SQLite"
+license = "MIT"
 
 [dependencies]
-axum = { version = "0.7.5", features = ["macros", "multipart"] }
-axum-server = { version = "0.6.0", features = ["tls-rustls"] }
-tokio = { version = "1.37.0", features = ["full"] }
-tower = "0.4.13"
-dotenv = "0.15.0"
-serde_json = "1.0.116"
-# 日志
-hhzx_log = {path = "src/bin/hhzx_log"}
-# orm
-sea-orm = { version = "0.12.15", features = [ "sqlx-mysql","runtime-tokio-rustls", "macros", "debug-print", "with-chrono" ] }
-chrono = "0.4.38"
-log = "0.4.21"
-env_logger = "0.11.3"
-tracing-subscriber = "0.3.18"
-tracing = "0.1.40"
-serde = { version = "1.0.198", features = ["derive"] }
-# 跨域
-tower-http = { version = "0.5.2", features = ["full"] }
-# jwt
-jsonwebtoken = "9.3.0"
-# 分布式id生成
-nanoid = "0.4.0"
-http = "1.1.0"
-
+axum = { version = "0.8.9", features = ["macros", "multipart"] }
+axum-server = { version = "0.9.2", features = ["tls-rustls-ring"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time", "io-util"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["cors", "compression-gzip", "trace", "timeout", "fs", "limit", "set-header"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros", "with-chrono"] }
+sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-mysql", "sqlx-sqlite", "with-chrono"] }
+argon2 = "0.6.0"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto", "use_pem"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1-rustls-tls"] }
+sha2 = "0.11.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+dotenvy = "0.15.7"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", features = ["serde"] }
+nanoid = "0.5.0"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+thiserror = "2.0.23"
+anyhow = "1.0.105"
+mailparse = { version = "0.19.0", default-features = false }
