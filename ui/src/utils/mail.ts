@@ -1,4 +1,4 @@
-import type { DeliveryMode, SentMessageStatus } from '@/types'
+import type { DeliveryMode, MailLimitsView, SentMessageStatus } from '@/types'
 
 export interface DeliveryModeMeta {
   label: string
@@ -106,9 +106,41 @@ export function describeSentResult(status: string, error?: string | null): SentR
   }
 }
 
-/** 与后端 mail_attachments 常量保持一致：单封邮件最多 10 个附件，合计不超过 8 MB（原始字节）。 */
-export const MAX_ATTACHMENTS = 10
-export const MAX_ATTACHMENT_TOTAL_BYTES = 8 * 1024 * 1024
+/**
+ * 后端默认限制的初始 fallback（真实限制由 GET /admin/mailboxes/delivery-config 与
+ * InboxPage.limits 下发，管理员可在后台修改）。调用方未传入 limits 时保持兼容默认值。
+ */
+export const DEFAULT_MAIL_LIMITS: Readonly<MailLimitsView> = {
+  outbound_max_attachments: 10,
+  outbound_max_total_mb: 8,
+  inbound_max_attachments: 20,
+  inbound_max_single_mb: 10,
+  inbound_max_total_mb: 16,
+}
+export const MAX_ATTACHMENTS = DEFAULT_MAIL_LIMITS.outbound_max_attachments
+export const MAX_ATTACHMENT_TOTAL_BYTES = DEFAULT_MAIL_LIMITS.outbound_max_total_mb * 1024 * 1024
+
+export interface AttachmentLimits {
+  maxAttachments?: number
+  maxTotalBytes?: number
+}
+
+function effectiveAttachmentCountLimit(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return MAX_ATTACHMENTS
+  return Math.floor(value)
+}
+
+function effectiveAttachmentBytesLimit(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return MAX_ATTACHMENT_TOTAL_BYTES
+  return Math.floor(value)
+}
+
+/** 把字节上限格式化为 MB 文案（默认 8 MB；自定义如 1 MB / 12 MB）。 */
+export function formatMegabyteLimit(maxTotalBytes?: number): string {
+  const bytes = effectiveAttachmentBytesLimit(maxTotalBytes)
+  const megabytes = bytes / (1024 * 1024)
+  return `${Number.isInteger(megabytes) ? String(megabytes) : String(Number(megabytes.toFixed(2)))} MB`
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '—'
@@ -151,7 +183,11 @@ function summarizeNames(names: string[]): string {
 export function planAttachmentAddition(
   existingSizes: number[],
   candidates: AttachmentCandidate[],
+  limits?: AttachmentLimits,
 ): AttachmentPlan {
+  const maxAttachments = effectiveAttachmentCountLimit(limits?.maxAttachments)
+  const maxTotalBytes = effectiveAttachmentBytesLimit(limits?.maxTotalBytes)
+  const maxTotalLabel = formatMegabyteLimit(maxTotalBytes)
   let count = existingSizes.length
   let total = existingSizes.reduce((sum, size) => sum + (Number.isFinite(size) && size > 0 ? size : 0), 0)
   const accepted: number[] = []
@@ -159,16 +195,16 @@ export function planAttachmentAddition(
   candidates.forEach((file, index) => {
     const name = file.name || `附件 ${index + 1}`
     const size = Number.isFinite(file.size) && file.size > 0 ? file.size : 0
-    if (count >= MAX_ATTACHMENTS) {
-      rejected.push({ index, name, reason: 'count', message: `最多添加 ${MAX_ATTACHMENTS} 个附件` })
+    if (count >= maxAttachments) {
+      rejected.push({ index, name, reason: 'count', message: `最多添加 ${maxAttachments} 个附件` })
       return
     }
-    if (total + size > MAX_ATTACHMENT_TOTAL_BYTES) {
+    if (total + size > maxTotalBytes) {
       rejected.push({
         index,
         name,
         reason: 'size',
-        message: `附件合计不能超过 ${MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)} MB`,
+        message: `附件合计不能超过 ${maxTotalLabel}`,
       })
       return
     }
@@ -180,13 +216,11 @@ export function planAttachmentAddition(
   const warnings: string[] = []
   const tooMany = rejected.filter((item) => item.reason === 'count').map((item) => item.name)
   if (tooMany.length) {
-    warnings.push(`最多添加 ${MAX_ATTACHMENTS} 个附件，已忽略：${summarizeNames(tooMany)}`)
+    warnings.push(`最多添加 ${maxAttachments} 个附件，已忽略：${summarizeNames(tooMany)}`)
   }
   const tooLarge = rejected.filter((item) => item.reason === 'size').map((item) => item.name)
   if (tooLarge.length) {
-    warnings.push(
-      `附件合计不能超过 ${MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024)} MB，已忽略：${summarizeNames(tooLarge)}`,
-    )
+    warnings.push(`附件合计不能超过 ${maxTotalLabel}，已忽略：${summarizeNames(tooLarge)}`)
   }
   return { accepted, rejected, warnings, count, totalBytes: total }
 }
@@ -221,8 +255,8 @@ export function readEditableText(editor: HTMLElement): string {
   return typeof inner === 'string' ? inner : editor.textContent || ''
 }
 
-export function attachmentSummary(count: number, totalBytes: number): string {
-  return `附件 ${count} 个 · 合计 ${formatBytes(totalBytes)} / 8 MB`
+export function attachmentSummary(count: number, totalBytes: number, maxTotalBytes?: number): string {
+  return `附件 ${count} 个 · 合计 ${formatBytes(totalBytes)} / ${formatMegabyteLimit(maxTotalBytes)}`
 }
 
 export interface SelectOption {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import MailComposer from '@/components/MailComposer.vue'
-import { FONT_FAMILY_OPTIONS, fileToBase64, readEditableText } from '@/utils/mail'
+import { DEFAULT_MAIL_LIMITS, FONT_FAMILY_OPTIONS, fileToBase64, readEditableText } from '@/utils/mail'
 import type {
   ComposerDraft,
   DiagnosticReport,
@@ -196,6 +196,7 @@ function inboxPage(overrides: Partial<InboxPage> = {}): InboxPage {
     size: 15,
     delivery_mode: 'direct',
     delivery_available: true,
+    limits: { ...DEFAULT_MAIL_LIMITS },
     ...overrides,
   }
 }
@@ -1249,6 +1250,51 @@ describe('AdminInbox webmail experience', () => {
     expect(second.text()).not.toContain('超大附件.bin')
     expect(mocks.message.warning).toHaveBeenCalledWith(expect.stringContaining('附件合计不能超过 8 MB'))
     second.unmount()
+    wrapper.unmount()
+  })
+
+  it('passes backend-provided outbound limits into the composer for display, warnings and rejection', async () => {
+    const customLimits = {
+      ...DEFAULT_MAIL_LIMITS,
+      outbound_max_attachments: 2,
+      outbound_max_total_mb: 1,
+    }
+    mocks.list.mockResolvedValueOnce(inboxPage({ limits: customLimits }))
+    const wrapper = mountInbox()
+    await flushPromises()
+    const state = setupState(wrapper)
+
+    expect(state.composeMaxAttachments).toBe(2)
+    expect(state.composeMaxTotalBytes).toBe(1024 * 1024)
+    await openComposer(wrapper)
+    expect(wrapper.find('.compose-footer').text()).toContain('附件 0 个 · 合计 0 B / 1 MB')
+    expect(wrapper.find('.attachments-count').text()).toBe('附件 0 个 · 合计 0 B / 1 MB')
+    expect(wrapper.find('.attachments-add-button').attributes('title')).toContain('最多 2 个，合计不超过 1 MB')
+    expect(wrapper.find('.attachments-empty').text()).toContain('最多 2 个，合计不超过 1 MB')
+    expect(wrapper.find('.compose-footer').text()).not.toContain('/ 8 MB')
+
+    const makeSizedFile = (name: string, content: string, size: number) => {
+      const file = new File([content], name, { type: 'application/octet-stream' })
+      Object.defineProperty(file, 'size', { value: size })
+      return file
+    }
+    const first = makeSizedFile('已占 600K.bin', 'a', 600 * 1024)
+    const tooLarge = makeSizedFile('超出 1MB 上限.bin', 'b', 600 * 1024)
+    const small = makeSizedFile('小文件.txt', 'c', 10 * 1024)
+    const tooMany = makeSizedFile('第三个.txt', 'd', 1)
+    await composer(wrapper).addFiles([first, tooLarge, small, tooMany])
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('.attachment-item')).toHaveLength(2)
+      expect(wrapper.findAll('.attachment-reading.done')).toHaveLength(2)
+    })
+
+    expect(wrapper.findAll('.attachment-name').map((item) => item.text())).toEqual(['已占 600K.bin', '小文件.txt'])
+    expect(wrapper.text()).not.toContain('超出 1MB 上限.bin')
+    expect(wrapper.text()).not.toContain('第三个.txt')
+    expect(mocks.message.warning).toHaveBeenCalledWith('最多添加 2 个附件，已忽略：第三个.txt')
+    expect(mocks.message.warning).toHaveBeenCalledWith('附件合计不能超过 1 MB，已忽略：超出 1MB 上限.bin')
+    expect(wrapper.find('.attachments-count').text()).toBe('附件 2 个 · 合计 610.0 KB / 1 MB')
+    expect(wrapper.find('.compose-footer').text()).toContain('附件 2 个 · 合计 610.0 KB / 1 MB')
     wrapper.unmount()
   })
 

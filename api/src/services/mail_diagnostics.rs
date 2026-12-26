@@ -19,13 +19,13 @@ use crate::{
     entity::{mail_messages, mailboxes},
     error::AppResult,
     services::{
+        mail_settings::{self, MailRuntimeConfig},
         mailboxes::{self as mailbox_service, UserMailboxView},
         mta_settings, outbound_mail,
     },
     state::AppState,
 };
 
-const PROBE_DOMAIN: &str = "qq.com";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUNDTRIP_WAIT: Duration = Duration::from_secs(8);
 
@@ -136,12 +136,13 @@ async fn smtp_probe(host: &str, port: u16, helo: &str) -> Result<String, String>
 }
 
 async fn probe_direct_route(
-    state: &AppState,
+    runtime: &MailRuntimeConfig,
     domain: &str,
     helo: &str,
 ) -> Result<(String, String), String> {
-    let hosts = outbound_mail::resolve_mx_hosts(state, domain).await?;
-    let port = state.config.mail_direct_smtp_port;
+    let hosts =
+        outbound_mail::resolve_mx_hosts(runtime.direct_mx_override.as_deref(), domain).await?;
+    let port = runtime.direct_port;
     let mut last_error = "没有可用的 MX 主机".to_string();
     for host in hosts.iter().take(3) {
         match smtp_probe(host, port, helo).await {
@@ -154,7 +155,8 @@ async fn probe_direct_route(
 
 pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<DiagnosticReport> {
     let started = Instant::now();
-    let mode = outbound_mail::delivery_mode(state).to_string();
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    let mode = runtime.mode().to_string();
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut checks = Vec::new();
     let mut test_message_id = None;
@@ -216,7 +218,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                 "请配置 INBOUND_SMTP_PORT（生产环境为 25）。",
             ));
         } else {
-            match smtp_probe(probe_host, probe_port, &state.config.mail_hostname).await {
+            match smtp_probe(probe_host, probe_port, &runtime.hostname).await {
                 Ok(detail) => checks.push(check(
                     "inbound",
                     "收信服务（ESMTP）",
@@ -245,7 +247,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
         "relay" => {
             let probe = timeout(
                 Duration::from_secs(5),
-                outbound_mail::probe_relay_connection(state),
+                outbound_mail::probe_relay_connection(&runtime),
             )
             .await;
             match probe {
@@ -264,7 +266,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                     "外发通道（SMTP 中继）",
                     "fail",
                     "Lettre 的中继连接测试返回未连接。",
-                    "请检查 SMTP_HOST、SMTP_PORT、TLS 模式以及账号凭据。",
+                    "请在后台「发信与诊断配置」检查中继主机、端口、TLS 模式以及账号凭据。",
                 )),
                 Ok(Err(error)) => checks.push(check(
                     "outbound_channel",
@@ -278,7 +280,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                     "外发通道（SMTP 中继）",
                     "fail",
                     "SMTP 中继连接探测超过 5 秒。",
-                    "请检查 SMTP_HOST、SMTP_PORT、TLS 模式以及网络出口。",
+                    "请在后台「发信与诊断配置」检查中继主机、端口、TLS 模式以及网络出口。",
                 )),
             }
         }
@@ -290,7 +292,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                 .unwrap_or_default();
             let probe = timeout(
                 Duration::from_secs(6),
-                probe_direct_route(state, &domain, &state.config.mail_hostname),
+                probe_direct_route(&runtime, &domain, &runtime.hostname),
             )
             .await;
             match probe {
@@ -302,7 +304,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                         "pass",
                         format!(
                             "本域 {domain} 的 MX 指向 {host}，Lettre 到 {}:{} 的 SMTP 握手成功。",
-                            host, state.config.mail_direct_smtp_port
+                            host, runtime.direct_port
                         ),
                         format!("真实协议探测：{detail}。"),
                     ));
@@ -322,7 +324,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                     "请检查 DNS MX 解析与出站 TCP 25 是否可达。",
                 )),
             }
-            if state.config.mail_direct_mx_override.is_some() {
+            if runtime.direct_mx_override.is_some() {
                 checks.push(check(
                     "external_route",
                     "外域直投抽样",
@@ -330,13 +332,13 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                     "当前使用受控 MX 路由（MAIL_DIRECT_MX_OVERRIDE），跳过公网抽样。",
                     "受控路由用于测试或指定网关，不能代表任意公网收件域的可达性。",
                 ));
-            } else {
+            } else if let Some(probe_domain) = runtime.diagnostic_probe_domain.clone() {
                 let canary = timeout(Duration::from_secs(5), async {
-                    let hosts = outbound_mail::resolve_mx_hosts(state, PROBE_DOMAIN).await?;
-                    let port = state.config.mail_direct_smtp_port;
+                    let hosts = outbound_mail::resolve_mx_hosts(None, &probe_domain).await?;
+                    let port = runtime.direct_port;
                     let mut last_error = "没有可用的 MX 主机".to_string();
                     for host in hosts.iter().take(2) {
-                        match smtp_probe(host, port, &state.config.mail_hostname).await {
+                        match smtp_probe(host, port, &runtime.hostname).await {
                             Ok(detail) => return Ok::<_, String>((host.clone(), detail)),
                             Err(error) => last_error = error,
                         }
@@ -349,7 +351,10 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                         "external_route",
                         "外域直投抽样",
                         "pass",
-                        format!("已成功连接公网收件域 {PROBE_DOMAIN} 的 MX（{host}）25 端口。"),
+                        format!(
+                            "已成功连接外网探测域 {probe_domain} 的 MX（{host}）{} 端口。",
+                            runtime.direct_port
+                        ),
                         "抽样通过说明当前公网出站 25 可达；不同收件域仍可能因反垃圾策略拒收。",
                     )),
                     Ok(Err(error)) => checks.push(check(
@@ -357,21 +362,34 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                         "外域直投抽样",
                         "warn",
                         format!(
-                            "无法连接公网收件域 {PROBE_DOMAIN} 的 MX:25，外域直投可能被云服务器拦截。"
+                            "无法连接外网探测域 {probe_domain} 的 MX:{}，外域直投可能被云服务器拦截。",
+                            runtime.direct_port
                         ),
                         format!(
-                            "抽样错误：{}。若需向 Gmail/QQ 等公网邮箱发信，请申请解封出站 TCP/25，或配置认证 SMTP 中继并关闭 MAIL_DIRECT_DELIVERY。",
-                            bounded(error)
+                            "抽样错误：{}。若需向公网邮箱发信，请申请解封出站 TCP/{}，或在后台改配认证 SMTP 中继。",
+                            bounded(error),
+                            runtime.direct_port
                         ),
                     )),
                     Err(_) => checks.push(check(
                         "external_route",
                         "外域直投抽样",
                         "warn",
-                        format!("探测 {PROBE_DOMAIN} 的公网 MX:25 超时，外域直投可能不可用。"),
+                        format!(
+                            "探测 {probe_domain} 的公网 MX:{} 超时，外域直投可能不可用。",
+                            runtime.direct_port
+                        ),
                         "请检查出站 TCP/25 或配置认证 SMTP 中继；本站域收发闭环不受此抽样结果影响。",
                     )),
                 }
+            } else {
+                checks.push(check(
+                    "external_route",
+                    "外域直投抽样",
+                    "skip",
+                    "管理员已关闭外网 MX 抽样探测。",
+                    "可在后台「发信与诊断配置」填写一个外网探测域名重新启用；真实本站域收发闭环仍会执行。",
+                ));
             }
         }
         _ => {
@@ -381,7 +399,7 @@ pub async fn run(state: &AppState, mailbox: &mailboxes::Model) -> AppResult<Diag
                 "外发通道",
                 "warn",
                 "未配置 SMTP 中继或 MX 直投，仅本站用户之间可以收发。",
-                "请在服务器环境变量中配置 SMTP_HOST 中继，或设置 MAIL_DIRECT_DELIVERY=true 并放行出站 TCP/25。",
+                "请在后台「发信与诊断配置」选择认证 SMTP 中继或 Lettre MX 直投，并保存后重新检测。",
             ));
         }
     }

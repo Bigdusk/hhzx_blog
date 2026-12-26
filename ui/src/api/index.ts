@@ -35,6 +35,7 @@ import type {
   MailboxStats,
   MailboxUpdatePayload,
   MailboxUserOption,
+  MailRuntimeView,
   MediaItem,
   NotificationPage,
   OrphanList,
@@ -61,6 +62,7 @@ import type {
   TimelinePayload,
   UpdateUserPayload,
   UpdateProfilePayload,
+  UpdateMailRuntimePayload,
   UploadResult,
   UserMailboxView,
 } from '@/types'
@@ -105,6 +107,9 @@ export const mailboxApi = {
   inboundConfig: () => request<InboundSettingsView>({ url: '/admin/mailboxes/inbound-config', method: 'GET' }),
   updateInboundConfig: (data: InboundSettingsUpdate) =>
     request<InboundSettingsView>({ url: '/admin/mailboxes/inbound-config', method: 'PUT', data }),
+  deliveryConfig: () => request<MailRuntimeView>({ url: '/admin/mailboxes/delivery-config', method: 'GET' }),
+  updateDeliveryConfig: (data: UpdateMailRuntimePayload) =>
+    request<MailRuntimeView>({ url: '/admin/mailboxes/delivery-config', method: 'PUT', data }),
   userOptions: (keyword?: string) =>
     request<MailboxUserOption[]>({ url: '/admin/mailboxes/user-options', method: 'GET', params: { keyword: keyword || undefined } }),
 }

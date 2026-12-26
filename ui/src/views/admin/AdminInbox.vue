@@ -25,6 +25,7 @@ import { useAuthStore } from '@/stores/auth'
 import { dialog, message } from '@/utils/feedback'
 import { formatDateTime } from '@/utils/format'
 import {
+  DEFAULT_MAIL_LIMITS,
   canRetrySent,
   deliveryModeMeta,
   diagnosticCheckMeta,
@@ -74,6 +75,7 @@ function emptyInboxPage(): InboxPage {
     size: PAGE_SIZE,
     delivery_mode: 'outbox',
     delivery_available: false,
+    limits: { ...DEFAULT_MAIL_LIMITS },
   }
 }
 
@@ -159,6 +161,18 @@ const sendResultInfo = computed(() =>
 const lastSendResultInfo = computed(() =>
   lastSendResult.value ? describeSentResult(lastSendResult.value.status, lastSendResult.value.error) : null,
 )
+
+// 写信附件限制由后端 InboxPage.limits 下发（管理员可在收信网关后台修改），这里的默认值仅作数据加载前的 fallback。
+const composeMaxAttachments = computed(
+  () => data.value.limits?.outbound_max_attachments ?? DEFAULT_MAIL_LIMITS.outbound_max_attachments,
+)
+const composeMaxTotalBytes = computed(() => {
+  const megabytes = data.value.limits?.outbound_max_total_mb
+  if (typeof megabytes !== 'number' || !Number.isFinite(megabytes) || megabytes <= 0) {
+    return DEFAULT_MAIL_LIMITS.outbound_max_total_mb * 1024 * 1024
+  }
+  return Math.floor(megabytes * 1024 * 1024)
+})
 
 const DIAGNOSTIC_TONE_ICONS = {
   success: CheckmarkCircleOutline,
@@ -1258,6 +1272,8 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
       :sending="sending"
       :error="composeError"
       :result="sendResult"
+      :max-attachments="composeMaxAttachments"
+      :max-total-bytes="composeMaxTotalBytes"
       @send="submitCompose"
       @cancel="closeCompose"
       @close="closeCompose"

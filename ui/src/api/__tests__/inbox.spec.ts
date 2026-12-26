@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DiagnosticReport, SentMessageDetail } from '@/types'
+import type { DiagnosticReport, MailRuntimeView, SentMessageDetail, UpdateMailRuntimePayload } from '@/types'
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
@@ -11,7 +11,7 @@ vi.mock('../http', () => ({
   request: mocks.request,
 }))
 
-import { inboxApi } from '../index'
+import { inboxApi, mailboxApi } from '../index'
 
 const report: DiagnosticReport = {
   status: 'ok',
@@ -79,5 +79,64 @@ describe('inboxApi diagnostics and attachments contract', () => {
     }
     await expect(inboxApi.send(payload)).resolves.toBe(detail)
     expect(mocks.request).toHaveBeenCalledWith({ url: '/inbox/send', method: 'POST', data: payload })
+  })
+})
+
+describe('mailboxApi delivery config contract', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('reads and updates /admin/mailboxes/delivery-config with the full runtime payload', async () => {
+    const runtime: MailRuntimeView = {
+      mode: 'relay',
+      hostname: 'mail.hhzx.top',
+      default_from: 'Hhzx Mail <no-reply@hhzx.top>',
+      direct_port: 25,
+      direct_mx_override: null,
+      relay_host: 'smtp.example.com',
+      relay_port: 587,
+      relay_username: 'mailer',
+      relay_password_configured: false,
+      relay_starttls: true,
+      public_ip: null,
+      diagnostic_probe_domain: null,
+      limits: {
+        outbound_max_attachments: 2,
+        outbound_max_total_mb: 1,
+        inbound_max_attachments: 8,
+        inbound_max_single_mb: 3,
+        inbound_max_total_mb: 6,
+      },
+    }
+    mocks.request.mockResolvedValueOnce(runtime)
+    await expect(mailboxApi.deliveryConfig()).resolves.toEqual(runtime)
+    expect(mocks.request).toHaveBeenNthCalledWith(1, {
+      url: '/admin/mailboxes/delivery-config',
+      method: 'GET',
+    })
+
+    const payload: UpdateMailRuntimePayload = {
+      mode: 'relay',
+      hostname: 'mail.hhzx.top',
+      default_from: 'Hhzx Mail <no-reply@hhzx.top>',
+      direct_port: 25,
+      direct_mx_override: null,
+      relay_host: 'smtp.example.com',
+      relay_port: 587,
+      relay_username: 'mailer',
+      relay_password: 'only-write',
+      relay_starttls: true,
+      public_ip: '2001:db8::10',
+      diagnostic_probe_domain: 'example.org',
+      limits: runtime.limits,
+    }
+    mocks.request.mockResolvedValueOnce(runtime)
+    await expect(mailboxApi.updateDeliveryConfig(payload)).resolves.toEqual(runtime)
+    expect(mocks.request).toHaveBeenNthCalledWith(2, {
+      url: '/admin/mailboxes/delivery-config',
+      method: 'PUT',
+      data: payload,
+    })
   })
 })

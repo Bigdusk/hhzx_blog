@@ -14,7 +14,9 @@ use crate::{
     entity::mail_messages,
     error::{AppError, AppResult},
     services::{
-        mail_attachments as attachment_service, mailboxes as mailbox_service,
+        mail_attachments as attachment_service,
+        mail_settings::{self, MailLimits},
+        mailboxes as mailbox_service,
         mta_settings::{self, InboundRuntimeConfig},
     },
     state::AppState,
@@ -196,6 +198,7 @@ fn collect_body_parts(
     attachment_names: &mut Vec<String>,
     attachments: &mut Vec<attachment_service::NewAttachment>,
     stored_attachment_bytes: &mut usize,
+    limits: &MailLimits,
 ) {
     if !part.subparts.is_empty() {
         for subpart in &part.subparts {
@@ -206,6 +209,7 @@ fn collect_body_parts(
                 attachment_names,
                 attachments,
                 stored_attachment_bytes,
+                limits,
             );
         }
         return;
@@ -233,16 +237,17 @@ fn collect_body_parts(
         // Decode the transfer encoding, while refusing to persist attachments that would make
         // external mail an unbounded disk-filling primitive. Bounded messages above the limit
         // remain readable; only the attachment payload is omitted.
-        if attachments.len() < attachment_service::MAX_INBOUND_ATTACHMENTS
+        if attachments.len() < limits.inbound_max_attachments
             && let Ok(data) = part.get_body_raw()
             && let Some(normalized) = attachment_service::inbound_attachment(
                 filename.as_deref(),
                 &content_type,
                 data,
                 attachments.len(),
+                limits.inbound_max_single_bytes,
             )
             && stored_attachment_bytes.saturating_add(normalized.data.len())
-                <= attachment_service::MAX_INBOUND_TOTAL_BYTES
+                <= limits.inbound_max_total_bytes
         {
             *stored_attachment_bytes += normalized.data.len();
             attachments.push(normalized);
@@ -266,6 +271,10 @@ fn collect_body_parts(
 /// Malformed messages never panic: whatever mailparse can recover is stored, with a lossy UTF-8
 /// body fallback when no MIME text part can be decoded.
 pub fn parse_inbound_message(raw: &[u8]) -> ParsedInboundMessage {
+    parse_inbound_message_with_limits(raw, &MailLimits::default())
+}
+
+pub fn parse_inbound_message_with_limits(raw: &[u8], limits: &MailLimits) -> ParsedInboundMessage {
     let mut message_id = None;
     let mut subject = String::new();
     let mut from_name = None;
@@ -296,6 +305,7 @@ pub fn parse_inbound_message(raw: &[u8]) -> ParsedInboundMessage {
             &mut attachment_names,
             &mut attachments,
             &mut stored_attachment_bytes,
+            limits,
         );
         body_text = texts
             .into_iter()
@@ -365,9 +375,14 @@ async fn store_message(
 ) -> AppResult<Vec<i64>> {
     // MIME parsing and HTML-to-text conversion are CPU-bound; keep them off Tokio's async workers.
     let raw_for_parse = raw.to_vec();
-    let parsed = tokio::task::spawn_blocking(move || parse_inbound_message(&raw_for_parse))
-        .await
-        .map_err(|error| AppError::Internal(error.into()))?;
+    let limits = mail_settings::load_runtime(&state.db, &state.config)
+        .await?
+        .limits;
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_inbound_message_with_limits(&raw_for_parse, &limits)
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.into()))?;
     let timestamp = now();
     let from_email = if parsed.from_email == "unknown@unknown" && !envelope_sender.is_empty() {
         truncate_chars(envelope_sender, 320)
@@ -950,7 +965,10 @@ pub async fn run_supervised(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{html_to_text, parse_from_header, parse_inbound_message};
+    use super::{
+        html_to_text, parse_from_header, parse_inbound_message, parse_inbound_message_with_limits,
+    };
+    use crate::services::mail_settings::MailLimits;
 
     #[test]
     fn parses_encoded_subject_multipart_and_dot_unstuffed_plain_text() {
@@ -1024,6 +1042,55 @@ mod tests {
         assert_eq!(parsed.from_email, "unknown@unknown");
         assert!(parsed.body_text.contains("not an rfc822 message"));
         assert!(html_to_text("<p>one<br>two &amp; three</p>").contains("one"));
+    }
+
+    #[test]
+    fn inbound_attachment_policy_comes_from_runtime_limits() {
+        let raw = concat!(
+            "From: Robot <robot@example.com>\r\n",
+            "Subject: Parameterized attachment limits\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=b\r\n",
+            "\r\n",
+            "--b\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "Body text\r\n",
+            "--b\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=first.bin\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "YQ==\r\n",
+            "--b\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=second.bin\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "Yg==\r\n",
+            "--b--\r\n"
+        );
+        let default = parse_inbound_message(raw.as_bytes());
+        assert_eq!(default.attachments.len(), 2);
+        let limits = MailLimits {
+            inbound_max_attachments: 1,
+            ..MailLimits::default()
+        };
+        let limited = parse_inbound_message_with_limits(raw.as_bytes(), &limits);
+        assert_eq!(limited.attachments.len(), 1);
+        assert_eq!(limited.attachments[0].filename, "first.bin");
+        assert_eq!(limited.attachments[0].data, b"a");
+        assert_eq!(limited.attachment_names.len(), 2);
+
+        let no_single = MailLimits {
+            inbound_max_single_bytes: 0,
+            ..MailLimits::default()
+        };
+        assert!(
+            parse_inbound_message_with_limits(raw.as_bytes(), &no_single)
+                .attachments
+                .is_empty()
+        );
     }
 
     #[test]

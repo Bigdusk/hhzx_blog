@@ -30,12 +30,14 @@ use sea_orm::{
 };
 
 use crate::{
+    config::SmtpConfig,
     entity::{mail_messages, mail_sent_messages, mailboxes},
     error::{AppError, AppResult},
     services::{
         inbound_mail,
         mail::{html_escape, is_permanent_bounce, next_retry_time},
         mail_attachments::{self as attachment_service, LoadedAttachment, NewAttachment},
+        mail_settings::{self, MailRuntimeConfig},
         mailboxes as mailbox_service,
     },
     state::AppState,
@@ -49,20 +51,6 @@ pub const STATUS_OUTBOX: &str = "outbox";
 pub const STATUS_SENT: &str = "sent";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_BOUNCED: &str = "bounced";
-
-pub fn delivery_mode(state: &AppState) -> &'static str {
-    if state.config.smtp.is_some() {
-        "relay"
-    } else if state.config.mail_direct_delivery {
-        "direct"
-    } else {
-        "outbox"
-    }
-}
-
-pub fn delivery_available(state: &AppState) -> bool {
-    state.config.smtp.is_some() || state.config.mail_direct_delivery
-}
 
 pub fn delivery_mode_description(mode: &str) -> &'static str {
     match mode {
@@ -497,12 +485,7 @@ async fn deliver_local_copies(
     Ok(external)
 }
 
-async fn build_transport(state: &AppState) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
-    let smtp = state
-        .config
-        .smtp
-        .as_ref()
-        .ok_or_else(|| "未配置 SMTP 中继".to_string())?;
+fn build_transport(smtp: &SmtpConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
     let mut builder = if smtp.starttls {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)
     } else {
@@ -518,10 +501,10 @@ async fn build_transport(state: &AppState) -> Result<AsyncSmtpTransport<Tokio1Ex
 }
 
 pub(crate) async fn resolve_mx_hosts(
-    state: &AppState,
+    mx_override: Option<&str>,
     domain: &str,
 ) -> Result<Vec<String>, String> {
-    if let Some(host) = state.config.mail_direct_mx_override.as_deref() {
+    if let Some(host) = mx_override {
         return Ok(vec![host.to_string()]);
     }
     let resolver = TokioResolver::builder_tokio()
@@ -558,8 +541,12 @@ pub(crate) async fn resolve_mx_hosts(
 }
 
 /// Probe an authenticated/opportunistic SMTP relay through Lettre (connect, EHLO, auth when set).
-pub(crate) async fn probe_relay_connection(state: &AppState) -> Result<bool, String> {
-    let transport = build_transport(state).await?;
+pub(crate) async fn probe_relay_connection(runtime: &MailRuntimeConfig) -> Result<bool, String> {
+    let smtp = runtime
+        .relay
+        .as_ref()
+        .ok_or_else(|| "未配置 SMTP 中继主机".to_string())?;
+    let transport = build_transport(smtp)?;
     transport
         .test_connection()
         .await
@@ -574,6 +561,9 @@ pub(crate) async fn send_diagnostic_mail(
     subject: &str,
     body_text: &str,
 ) -> Result<String, String> {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config)
+        .await
+        .map_err(|error| format!("加载发信配置失败：{error}"))?;
     let from_address = mailbox
         .address
         .parse::<lettre::Address>()
@@ -588,7 +578,7 @@ pub(crate) async fn send_diagnostic_mail(
         "<diag.{}.{}@{}>",
         chrono::Utc::now().timestamp_millis(),
         nanoid::nanoid!(12),
-        state.config.mail_hostname
+        runtime.hostname
     );
     let body_html = plain_text_to_html(body_text);
     let message = Message::builder()
@@ -621,7 +611,7 @@ pub(crate) async fn send_diagnostic_mail(
 }
 
 async fn send_direct_mx(
-    state: &AppState,
+    runtime: &MailRuntimeConfig,
     from: &str,
     recipients: &[String],
     raw: &[u8],
@@ -639,7 +629,7 @@ async fn send_direct_mx(
         let hosts = if let Some(hosts) = mx_cache.get(&domain) {
             hosts.clone()
         } else {
-            let hosts = resolve_mx_hosts(state, &domain).await?;
+            let hosts = resolve_mx_hosts(runtime.direct_mx_override.as_deref(), &domain).await?;
             mx_cache.insert(domain.clone(), hosts.clone());
             hosts
         };
@@ -658,7 +648,7 @@ async fn send_direct_mx(
                 break;
             }
             let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
-                .port(state.config.mail_direct_smtp_port)
+                .port(runtime.direct_port)
                 .timeout(Some(remaining.min(Duration::from_secs(4))));
             if let Ok(parameters) = TlsParameters::new(host.clone()) {
                 builder = builder.tls(Tls::Opportunistic(parameters));
@@ -692,8 +682,15 @@ pub async fn deliver_raw_external(
     if recipients.is_empty() {
         return Ok(());
     }
-    if state.config.smtp.is_some() {
-        let transport = build_transport(state).await?;
+    let runtime = mail_settings::load_runtime(&state.db, &state.config)
+        .await
+        .map_err(|error| format!("加载发信配置失败：{error}"))?;
+    if runtime.mode() == "relay" {
+        let smtp = runtime
+            .relay
+            .as_ref()
+            .ok_or_else(|| "未配置 SMTP 中继".to_string())?;
+        let transport = build_transport(smtp)?;
         let from_address = from
             .parse::<lettre::Address>()
             .map_err(|_| "发件地址无效".to_string())?;
@@ -713,8 +710,8 @@ pub async fn deliver_raw_external(
             .map(|_| ())
             .map_err(|error| format!("SMTP 中继投递失败：{error}"));
     }
-    if state.config.mail_direct_delivery {
-        return send_direct_mx(state, from, recipients, raw).await;
+    if runtime.mode() == "direct" {
+        return send_direct_mx(&runtime, from, recipients, raw).await;
     }
     Err("OUTBOX_ONLY".to_string())
 }
@@ -740,11 +737,12 @@ pub async fn queue_and_send_user_mail(
     if mailbox.status != mailbox_service::STATUS_ACTIVE {
         return Err(AppError::Forbidden("当前邮箱已停用，无法发信".to_string()));
     }
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
     let message_id = format!(
         "<{}.{}@{}>",
         chrono::Utc::now().timestamp_millis(),
         nanoid::nanoid!(16),
-        state.config.mail_hostname
+        runtime.hostname
     );
     let timestamp = now();
     // Persist blobs before the database transaction so a committed row never points at missing
@@ -860,7 +858,8 @@ pub async fn deliver_sent_message(
         return Ok(active.update(&state.db).await?);
     }
 
-    if !delivery_available(state) {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    if !runtime.delivery_available() {
         active.status = Set(STATUS_OUTBOX.to_string());
         active.error = Set(None);
         active.next_attempt_at = Set(Some(timestamp));
@@ -924,7 +923,8 @@ pub async fn retry_sent_now(state: &AppState, id: i64) -> AppResult<mail_sent_me
             "该邮件已永久退信，不能重试".to_string(),
         ));
     }
-    if !delivery_available(state) {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    if !runtime.delivery_available() {
         return Err(AppError::BadRequest(
             "尚未配置外发通道（SMTP 中继或 MX 直投）".to_string(),
         ));
@@ -939,7 +939,8 @@ pub async fn retry_sent_now(state: &AppState, id: i64) -> AppResult<mail_sent_me
 }
 
 pub async fn retry_due_sent(state: &AppState, limit: usize) -> AppResult<usize> {
-    if !delivery_available(state) {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    if !runtime.delivery_available() {
         return Ok(0);
     }
     let timestamp = now();

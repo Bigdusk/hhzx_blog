@@ -17,15 +17,10 @@ use sha2::{Digest, Sha256};
 use crate::{
     entity::mail_attachments,
     error::{AppError, AppResult},
+    services::mail_settings::MailLimits,
     state::AppState,
     utils::now,
 };
-
-pub const MAX_OUTBOUND_ATTACHMENTS: usize = 10;
-pub const MAX_OUTBOUND_TOTAL_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_INBOUND_ATTACHMENTS: usize = 20;
-pub const MAX_INBOUND_SINGLE_BYTES: usize = 10 * 1024 * 1024;
-pub const MAX_INBOUND_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// One attachment uploaded in the JSON compose request. `data_base64` is standard padded base64.
 #[derive(Debug, Clone, Deserialize)]
@@ -122,10 +117,14 @@ fn normalize_content_type(raw: Option<&str>) -> String {
 }
 
 /// Decode browser-supplied attachments and enforce count/size limits before touching the disk.
-pub fn validate_uploads(uploads: &[AttachmentUpload]) -> AppResult<Vec<NewAttachment>> {
-    if uploads.len() > MAX_OUTBOUND_ATTACHMENTS {
+pub fn validate_uploads(
+    uploads: &[AttachmentUpload],
+    limits: &MailLimits,
+) -> AppResult<Vec<NewAttachment>> {
+    if uploads.len() > limits.outbound_max_attachments {
         return Err(AppError::BadRequest(format!(
-            "附件最多 {MAX_OUTBOUND_ATTACHMENTS} 个"
+            "附件最多 {} 个",
+            limits.outbound_max_attachments
         )));
     }
     let mut total = 0usize;
@@ -135,10 +134,10 @@ pub fn validate_uploads(uploads: &[AttachmentUpload]) -> AppResult<Vec<NewAttach
             AppError::BadRequest(format!("第 {} 个附件内容不是有效的 Base64", index + 1))
         })?;
         total = total.saturating_add(data.len());
-        if total > MAX_OUTBOUND_TOTAL_BYTES {
+        if total > limits.outbound_max_total_bytes {
             return Err(AppError::BadRequest(format!(
                 "附件合计不能超过 {} MB",
-                MAX_OUTBOUND_TOTAL_BYTES / (1024 * 1024)
+                limits.outbound_max_total_bytes / (1024 * 1024)
             )));
         }
         decoded.push(NewAttachment {
@@ -157,8 +156,9 @@ pub fn inbound_attachment(
     content_type: &str,
     data: Vec<u8>,
     index: usize,
+    max_single_bytes: usize,
 ) -> Option<NewAttachment> {
-    if data.len() > MAX_INBOUND_SINGLE_BYTES {
+    if data.len() > max_single_bytes {
         return None;
     }
     Some(NewAttachment {
@@ -402,6 +402,7 @@ pub fn total_size(rows: &[mail_attachments::Model]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{AttachmentUpload, clean_filename, normalize_content_type, validate_uploads};
+    use crate::services::mail_settings::MailLimits;
 
     #[test]
     fn filenames_and_mime_types_are_normalized() {
@@ -427,28 +428,60 @@ mod tests {
 
     #[test]
     fn upload_validation_decodes_and_rejects_bad_or_oversize_payloads() {
-        let valid = validate_uploads(&[AttachmentUpload {
-            filename: "hello.txt".to_string(),
-            content_type: Some("text/plain".to_string()),
-            data_base64: "aGVsbG8=".to_string(),
-        }])
+        let limits = MailLimits::default();
+        let valid = validate_uploads(
+            &[AttachmentUpload {
+                filename: "hello.txt".to_string(),
+                content_type: Some("text/plain".to_string()),
+                data_base64: "aGVsbG8=".to_string(),
+            }],
+            &limits,
+        )
         .unwrap();
         assert_eq!(valid[0].data, b"hello");
         assert!(
-            validate_uploads(&[AttachmentUpload {
-                filename: "bad.bin".to_string(),
-                content_type: None,
-                data_base64: "not base64!".to_string(),
-            }])
+            validate_uploads(
+                &[AttachmentUpload {
+                    filename: "bad.bin".to_string(),
+                    content_type: None,
+                    data_base64: "not base64!".to_string(),
+                }],
+                &limits
+            )
             .is_err()
         );
-        let huge = "A".repeat((super::MAX_OUTBOUND_TOTAL_BYTES / 3) * 4 + 8);
+        let huge = "A".repeat((limits.outbound_max_total_bytes / 3) * 4 + 8);
         assert!(
-            validate_uploads(&[AttachmentUpload {
-                filename: "huge.bin".to_string(),
-                content_type: None,
-                data_base64: huge,
-            }])
+            validate_uploads(
+                &[AttachmentUpload {
+                    filename: "huge.bin".to_string(),
+                    content_type: None,
+                    data_base64: huge,
+                }],
+                &limits
+            )
+            .is_err()
+        );
+        let tiny = MailLimits {
+            outbound_max_attachments: 1,
+            ..MailLimits::default()
+        };
+        assert!(
+            validate_uploads(
+                &[
+                    AttachmentUpload {
+                        filename: "a.txt".to_string(),
+                        content_type: None,
+                        data_base64: "YQ==".to_string(),
+                    },
+                    AttachmentUpload {
+                        filename: "b.txt".to_string(),
+                        content_type: None,
+                        data_base64: "Yg==".to_string(),
+                    },
+                ],
+                &tiny,
+            )
             .is_err()
         );
     }

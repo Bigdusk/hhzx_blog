@@ -18,6 +18,7 @@ use crate::{
     services::mta_settings::{self, InboundSettingsUpdate, InboundSettingsView},
     services::{
         mail_attachments as attachment_service,
+        mail_settings::{self, MailRuntimeView, UpdateMailRuntimePayload},
         mailboxes::{
             self as mailbox_service, MailboxAdminView, MailboxPolicyView, UserMailboxView,
         },
@@ -611,10 +612,11 @@ pub async fn inbound_config(
     let settings =
         mta_settings::load(&state.db, &state.config.inbound_smtp, &state.config.mailbox).await?;
     let policy = mailbox_service::resolve_policy(&state.db, &state.config.mailbox).await?;
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
     Ok(success(mta_settings::attach_dns_guide(
         settings.view(),
         &policy.domain,
-        state.config.mail_public_ip.as_deref(),
+        runtime.public_ip.as_deref(),
     )))
 }
 
@@ -637,11 +639,30 @@ pub async fn apply_inbound_update(
     mta_settings::save(&state.db, &updated).await?;
     state.notify_inbound_changed();
     let policy = mailbox_service::resolve_policy(&state.db, &state.config.mailbox).await?;
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
     Ok(mta_settings::attach_dns_guide(
         updated.view(),
         &policy.domain,
-        state.config.mail_public_ip.as_deref(),
+        runtime.public_ip.as_deref(),
     ))
+}
+
+/// Admin-editable outbound transport, attachment limits and diagnostic/DNS settings.
+pub async fn delivery_config(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthUser>,
+) -> AppResult<Json<ApiResponse<MailRuntimeView>>> {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    Ok(success(runtime.view()))
+}
+
+pub async fn update_delivery_config(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthUser>,
+    Json(payload): Json<UpdateMailRuntimePayload>,
+) -> AppResult<Json<ApiResponse<MailRuntimeView>>> {
+    let runtime = mail_settings::save_runtime(&state, payload).await?;
+    Ok(success(runtime.view()))
 }
 
 #[derive(Debug, Deserialize)]

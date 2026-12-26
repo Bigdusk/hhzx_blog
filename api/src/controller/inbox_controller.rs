@@ -19,6 +19,7 @@ use crate::{
     services::{
         mail_attachments::{self as attachment_service, AttachmentUpload, MailAttachmentView},
         mail_diagnostics::{self, DiagnosticReport},
+        mail_settings::{self, MailLimitsView},
         mailboxes::UserMailboxView,
         outbound_mail::{self, prepare_body, validate_recipients, validate_subject},
     },
@@ -61,6 +62,7 @@ pub struct InboxPage {
     pub size: u64,
     pub delivery_mode: String,
     pub delivery_available: bool,
+    pub limits: MailLimitsView,
 }
 
 #[derive(Debug, Serialize)]
@@ -295,6 +297,7 @@ async fn build_page(
         .filter(mail_messages::Column::ReadAt.is_null())
         .count(&state.db)
         .await?;
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
     Ok(InboxPage {
         mailbox: mailbox_view,
         items: rows.iter().map(InboxMessageSummary::from).collect(),
@@ -302,8 +305,9 @@ async fn build_page(
         unread,
         page,
         size,
-        delivery_mode: outbound_mail::delivery_mode(state).to_string(),
-        delivery_available: outbound_mail::delivery_available(state),
+        delivery_mode: runtime.mode().to_string(),
+        delivery_available: runtime.delivery_available(),
+        limits: runtime.view().limits,
     })
 }
 
@@ -314,6 +318,7 @@ pub async fn list_mine(
 ) -> AppResult<Json<ApiResponse<InboxPage>>> {
     let Some(mailbox) = mailbox_for_user(&state, auth.user.id).await? else {
         let (page, size) = normalize_page(query.page, query.size, 20, 100);
+        let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
         return Ok(success(InboxPage {
             mailbox: None,
             items: Vec::new(),
@@ -321,8 +326,9 @@ pub async fn list_mine(
             unread: 0,
             page,
             size,
-            delivery_mode: outbound_mail::delivery_mode(&state).to_string(),
-            delivery_available: outbound_mail::delivery_available(&state),
+            delivery_mode: runtime.mode().to_string(),
+            delivery_available: runtime.delivery_available(),
+            limits: runtime.view().limits,
         }));
     };
     let mailbox_view = UserMailboxView::from(mailbox.clone());
@@ -385,7 +391,8 @@ pub async fn send_mail(
     }
     let (to, cc, bcc) = validate_recipients(&payload.to, &payload.cc, &payload.bcc)?;
     let subject = validate_subject(&payload.subject)?;
-    let attachments = attachment_service::validate_uploads(&payload.attachments)?;
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    let attachments = attachment_service::validate_uploads(&payload.attachments, &runtime.limits)?;
     let body = prepare_body(
         &payload.body_text,
         payload.body_html.as_deref(),
@@ -428,14 +435,15 @@ pub async fn list_sent(
     Query(query): Query<SentQuery>,
 ) -> AppResult<Json<ApiResponse<SentPage>>> {
     let (page, size) = normalize_page(query.page, query.size, 20, 100);
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
     let Some(mailbox) = mailbox_for_user(&state, auth.user.id).await? else {
         return Ok(success(SentPage {
             items: Vec::new(),
             total: 0,
             page,
             size,
-            delivery_mode: outbound_mail::delivery_mode(&state).to_string(),
-            delivery_available: outbound_mail::delivery_available(&state),
+            delivery_mode: runtime.mode().to_string(),
+            delivery_available: runtime.delivery_available(),
         }));
     };
     let mut select = mail_sent_messages::Entity::find()
@@ -481,8 +489,8 @@ pub async fn list_sent(
         total,
         page,
         size,
-        delivery_mode: outbound_mail::delivery_mode(&state).to_string(),
-        delivery_available: outbound_mail::delivery_available(&state),
+        delivery_mode: runtime.mode().to_string(),
+        delivery_available: runtime.delivery_available(),
     }))
 }
 

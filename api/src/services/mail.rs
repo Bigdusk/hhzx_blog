@@ -12,7 +12,10 @@ use sea_orm::{
 use crate::{
     entity::{email_outbox, email_tokens, subscribers, user},
     error::{AppError, AppResult},
-    services::analytics::{hash_token, new_token},
+    services::{
+        analytics::{hash_token, new_token},
+        mail_settings,
+    },
     state::AppState,
     utils::now,
 };
@@ -56,7 +59,11 @@ async fn attempt_smtp(
     body_text: &str,
     body_html: Option<&str>,
 ) -> AppResult<(String, Option<String>)> {
-    if let Some(smtp) = &state.config.smtp {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    if runtime.mode() == "relay" {
+        let smtp = runtime.relay.as_ref().ok_or_else(|| {
+            AppError::Internal(anyhow::anyhow!("外发模式为中继，但未配置中继主机"))
+        })?;
         let from = smtp
             .from
             .parse::<Mailbox>()
@@ -105,14 +112,10 @@ async fn attempt_smtp(
             }
         };
     }
-    if state.config.mail_direct_delivery {
-        let from = state
-            .config
-            .mail_default_from
-            .parse::<Mailbox>()
-            .map_err(|error| {
-                AppError::Internal(anyhow::anyhow!("MAIL_DEFAULT_FROM 格式错误: {error}"))
-            })?;
+    if runtime.mode() == "direct" {
+        let from = runtime.default_from.parse::<Mailbox>().map_err(|error| {
+            AppError::Internal(anyhow::anyhow!("MAIL_DEFAULT_FROM 格式错误: {error}"))
+        })?;
         let to = to_email
             .parse::<Mailbox>()
             .map_err(|error| AppError::BadRequest(format!("收件人邮箱格式错误: {error}")))?;
@@ -180,7 +183,8 @@ async fn deliver(
     let timestamp = now();
     let (status, error_message) =
         attempt_smtp(state, to_email, subject, body_text, body_html).await?;
-    let attempted = state.config.smtp.is_some() || state.config.mail_direct_delivery;
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    let attempted = runtime.delivery_available();
     let attempts = if attempted { 1 } else { 0 };
     let next_attempt_at = if status == "failed" {
         Some(next_retry_time(attempts))
@@ -227,7 +231,8 @@ pub async fn retry_outbox_email(state: &AppState, id: i64) -> AppResult<email_ou
             "该邮件已被判定为永久退信，不再重试".to_string(),
         ));
     }
-    if state.config.smtp.is_none() && !state.config.mail_direct_delivery {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    if !runtime.delivery_available() {
         return Err(AppError::BadRequest(
             "尚未配置 SMTP，无法重试发送".to_string(),
         ));
@@ -271,7 +276,8 @@ pub async fn retry_outbox_email(state: &AppState, id: i64) -> AppResult<email_ou
 
 /// Worker entry point: retries due failed/outbox rows with exponential backoff.
 pub async fn retry_due_emails(state: &AppState, limit: usize) -> AppResult<usize> {
-    if state.config.smtp.is_none() && !state.config.mail_direct_delivery {
+    let runtime = mail_settings::load_runtime(&state.db, &state.config).await?;
+    if !runtime.delivery_available() {
         return Ok(0);
     }
     let timestamp = now();

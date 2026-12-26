@@ -63,6 +63,50 @@ export interface DnsRecordGuide {
   note: string
 }
 
+/** 管理员可修改的附件限制（外发用于写信窗口与发送校验，入站用于收信解析）。 */
+export interface MailLimitsView {
+  outbound_max_attachments: number
+  outbound_max_total_mb: number
+  inbound_max_attachments: number
+  inbound_max_single_mb: number
+  inbound_max_total_mb: number
+}
+
+/** GET/PUT /admin/mailboxes/delivery-config 返回的运行时邮件配置（永不包含中继密码明文）。 */
+export interface MailRuntimeView {
+  mode: DeliveryMode
+  hostname: string
+  default_from: string
+  direct_port: number
+  direct_mx_override: string | null
+  relay_host: string
+  relay_port: number
+  relay_username: string | null
+  relay_password_configured: boolean
+  relay_starttls: boolean
+  public_ip: string | null
+  diagnostic_probe_domain: string | null
+  limits: MailLimitsView
+}
+
+/** PUT delivery-config 的可写字段；relay_password 只写且不返回。 */
+export interface UpdateMailRuntimePayload {
+  mode: DeliveryMode
+  hostname: string
+  default_from: string
+  direct_port: number
+  direct_mx_override: string | null
+  relay_host: string
+  relay_port: number
+  relay_username: string | null
+  relay_password?: string
+  clear_relay_password?: boolean
+  relay_starttls: boolean
+  public_ip: string | null
+  diagnostic_probe_domain: string | null
+  limits: MailLimitsView
+}
+
 export interface InboundSettingsUpdate {
   enabled: boolean
   hostname: string
@@ -158,6 +202,7 @@ export interface InboxPage {
   size: number
   delivery_mode: DeliveryMode
   delivery_available: boolean
+  limits: MailLimitsView
 }
 
 export type SentMessageStatus = 'pending' | 'outbox' | 'sent' | 'failed' | 'bounced'

@@ -391,6 +391,11 @@ pub fn build_router(state: AppState) -> Router {
                 get(mailbox_controller::inbound_config)
                     .put(mailbox_controller::update_inbound_config),
             )
+            .route(
+                "/admin/mailboxes/delivery-config",
+                get(mailbox_controller::delivery_config)
+                    .put(mailbox_controller::update_delivery_config),
+            )
             .route("/admin/mailboxes/stats", get(mailbox_controller::stats))
             .route(
                 "/admin/mailboxes/user-options",

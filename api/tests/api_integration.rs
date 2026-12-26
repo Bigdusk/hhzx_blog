@@ -8815,3 +8815,396 @@ async fn inbound_smtp_attachment_is_stored_and_downloadable_from_inbox() {
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server).await;
 }
+
+#[tokio::test]
+async fn admin_runtime_config_changes_transport_limits_and_dns_without_restart() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = tokio::io::BufReader::new(read_half);
+        write_half
+            .write_all(b"220 runtime-mock ESMTP\r\n")
+            .await
+            .unwrap();
+        let mut commands = Vec::new();
+        let mut data = String::new();
+        let mut in_data = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            if in_data {
+                if line == ".\r\n" || line == ".\n" {
+                    in_data = false;
+                    write_half.write_all(b"250 queued\r\n").await.unwrap();
+                } else {
+                    data.push_str(&line);
+                }
+                continue;
+            }
+            let upper = line.trim().to_ascii_uppercase();
+            commands.push(line.trim().to_string());
+            if upper.starts_with("EHLO") {
+                write_half
+                    .write_all(b"250-runtime-mock\r\n250 SIZE 10485760\r\n")
+                    .await
+                    .unwrap();
+            } else if upper.starts_with("HELO") {
+                write_half.write_all(b"250 runtime-mock\r\n").await.unwrap();
+            } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                write_half.write_all(b"250 OK\r\n").await.unwrap();
+            } else if upper == "DATA" {
+                write_half.write_all(b"354 send data\r\n").await.unwrap();
+                in_data = true;
+            } else if upper.starts_with("QUIT") {
+                write_half.write_all(b"221 Bye\r\n").await.unwrap();
+                break;
+            } else {
+                write_half.write_all(b"250 OK\r\n").await.unwrap();
+            }
+        }
+        (commands, data)
+    });
+
+    let app = setup().await;
+    let admin = login(&app, "hhzx", "Admin@123456").await;
+    let user = login(&app, "user1", "User@123456").await;
+    let (status, initial) = call(
+        &app,
+        Method::GET,
+        "/api/admin/mailboxes/delivery-config",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "initial runtime config failed: {initial}"
+    );
+    assert_eq!(initial["data"]["mode"], "outbox");
+    assert_eq!(initial["data"]["limits"]["outbound_max_attachments"], 10);
+    assert_eq!(initial["data"]["limits"]["outbound_max_total_mb"], 8);
+    assert_eq!(initial["data"]["limits"]["inbound_max_attachments"], 20);
+    assert_eq!(initial["data"]["diagnostic_probe_domain"], "qq.com");
+    assert!(initial["data"].get("relay_password").is_none());
+
+    let limits = json!({
+        "outbound_max_attachments": 1,
+        "outbound_max_total_mb": 1,
+        "inbound_max_attachments": 2,
+        "inbound_max_single_mb": 1,
+        "inbound_max_total_mb": 2
+    });
+    let (status, saved) = call(
+        &app,
+        Method::PUT,
+        "/api/admin/mailboxes/delivery-config",
+        Some(&admin),
+        Some(json!({
+            "mode": "direct",
+            "hostname": "mail.runtime.test",
+            "default_from": "Hhzx Runtime <no-reply@runtime.test>",
+            "direct_port": mock_port,
+            "direct_mx_override": "127.0.0.1",
+            "relay_host": "smtp.relay.test",
+            "relay_port": 587,
+            "relay_username": "relay-user",
+            "relay_password": "super-secret-relay-pass",
+            "clear_relay_password": false,
+            "relay_starttls": true,
+            "public_ip": "203.0.113.77",
+            "diagnostic_probe_domain": "",
+            "limits": limits
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "save runtime config failed: {saved}"
+    );
+    assert_eq!(saved["data"]["mode"], "direct");
+    assert_eq!(saved["data"]["hostname"], "mail.runtime.test");
+    assert_eq!(saved["data"]["direct_port"], mock_port);
+    assert_eq!(
+        saved["data"]["default_from"],
+        "Hhzx Runtime <no-reply@runtime.test>"
+    );
+    assert_eq!(saved["data"]["relay_host"], "smtp.relay.test");
+    assert_eq!(saved["data"]["relay_username"], "relay-user");
+    assert_eq!(saved["data"]["relay_password_configured"], true);
+    assert_eq!(saved["data"]["public_ip"], "203.0.113.77");
+    assert!(saved["data"]["diagnostic_probe_domain"].is_null());
+    assert_eq!(saved["data"]["limits"], limits);
+    assert!(!saved.to_string().contains("super-secret-relay-pass"));
+    let (status, loaded) = call(
+        &app,
+        Method::GET,
+        "/api/admin/mailboxes/delivery-config",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(loaded["data"]["limits"]["outbound_max_total_mb"], 1);
+    assert!(!loaded.to_string().contains("super-secret-relay-pass"));
+
+    // DNS checklist uses the admin-edited public IP immediately.
+    let (status, inbound) = call(
+        &app,
+        Method::GET,
+        "/api/admin/mailboxes/inbound-config",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "inbound config failed: {inbound}");
+    assert_eq!(inbound["data"]["public_ip"], "203.0.113.77");
+    let guide = inbound["data"]["dns_guide"].as_array().unwrap();
+    assert!(
+        guide
+            .iter()
+            .any(|row| row["record_type"] == "A" && row["value"] == "203.0.113.77")
+    );
+    assert!(
+        guide.iter().any(
+            |row| row["record_type"] == "TXT" && row["value"] == "v=spf1 ip4:203.0.113.77 ~all"
+        )
+    );
+    assert!(
+        guide
+            .iter()
+            .any(|row| row["record_type"] == "PTR" && row["host"] == "203.0.113.77")
+    );
+
+    // The user-facing inbox exposes the same runtime mode and limits for the composer.
+    let (status, inbox) = call(
+        &app,
+        Method::GET,
+        "/api/inbox/messages?size=10",
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inbox["data"]["delivery_mode"], "direct");
+    assert_eq!(inbox["data"]["delivery_available"], true);
+    assert_eq!(inbox["data"]["limits"]["outbound_max_attachments"], 1);
+    assert_eq!(inbox["data"]["limits"]["outbound_max_total_mb"], 1);
+
+    // Backend enforcement follows the edited limits, not hardcoded defaults.
+    let (status, too_many) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["user1@hhzx.local"],
+            "subject": "Runtime attachment count",
+            "body_text": "count should be rejected",
+            "attachments": [
+                {"filename": "a.txt", "data_base64": "YQ=="},
+                {"filename": "b.txt", "data_base64": "Yg=="}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "count limit not applied: {too_many}"
+    );
+    assert!(
+        too_many["message"]
+            .as_str()
+            .unwrap()
+            .contains("附件最多 1 个")
+    );
+    let huge = "A".repeat(((1024 * 1024) / 3) * 4 + 8);
+    let (status, too_large) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["user1@hhzx.local"],
+            "subject": "Runtime attachment total",
+            "body_text": "total should be rejected",
+            "attachments": [{"filename": "huge.bin", "data_base64": huge}]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "total limit not applied: {too_large}"
+    );
+    assert!(
+        too_large["message"]
+            .as_str()
+            .unwrap()
+            .contains("附件合计不能超过 1 MB")
+    );
+
+    // Switching to direct mode takes effect for the very next send with no restart. The edited
+    // port/override/hostname are used by the real Lettre worker.
+    let (status, external) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["external@example.test"],
+            "subject": "Admin runtime direct delivery",
+            "body_text": "Delivered using the admin-edited direct MX settings.",
+            "attachments": [{"filename": "a.txt", "data_base64": "YQ=="}]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "runtime direct send failed: {external}"
+    );
+    assert_eq!(external["data"]["status"], "sent", "{external}");
+    assert_eq!(external["data"]["attempts"], 1);
+    let (commands, data) = mock_server.await.unwrap();
+    let joined = commands.join("\n");
+    assert!(joined.contains("MAIL FROM:<user1@hhzx.local>"), "{joined}");
+    assert!(
+        joined.contains("RCPT TO:<external@example.test>"),
+        "{joined}"
+    );
+    assert!(data.contains("Subject: Admin runtime direct delivery"));
+    assert!(data.contains("Content-Disposition: attachment"));
+
+    // Admin-edited relay credentials persist without being returned. A blank password keeps the
+    // existing secret; explicit clear removes it. The mode switch itself is immediate.
+    let (status, outbox_mode) = call(
+        &app,
+        Method::PUT,
+        "/api/admin/mailboxes/delivery-config",
+        Some(&admin),
+        Some(json!({
+            "mode": "outbox",
+            "hostname": "mail.runtime.test",
+            "default_from": "Hhzx Runtime <no-reply@runtime.test>",
+            "direct_port": mock_port,
+            "direct_mx_override": "",
+            "relay_host": "smtp.relay.test",
+            "relay_port": 587,
+            "relay_username": "relay-user",
+            "relay_password": "",
+            "clear_relay_password": false,
+            "relay_starttls": false,
+            "public_ip": "203.0.113.77",
+            "diagnostic_probe_domain": "example.org",
+            "limits": limits
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "switch to outbox failed: {outbox_mode}"
+    );
+    assert_eq!(outbox_mode["data"]["mode"], "outbox");
+    assert_eq!(outbox_mode["data"]["relay_password_configured"], true);
+    assert_eq!(outbox_mode["data"]["relay_starttls"], false);
+    assert_eq!(
+        outbox_mode["data"]["diagnostic_probe_domain"],
+        "example.org"
+    );
+    let (status, queued) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["external2@example.test"],
+            "subject": "No transport after runtime switch",
+            "body_text": "Only recorded in Sent."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(queued["data"]["status"], "outbox", "{queued}");
+
+    let (status, cleared) = call(
+        &app,
+        Method::PUT,
+        "/api/admin/mailboxes/delivery-config",
+        Some(&admin),
+        Some(json!({
+            "mode": "outbox",
+            "hostname": "mail.runtime.test",
+            "default_from": "Hhzx Runtime <no-reply@runtime.test>",
+            "direct_port": 25,
+            "direct_mx_override": "",
+            "relay_host": "",
+            "relay_port": 587,
+            "relay_username": "",
+            "relay_password": "",
+            "clear_relay_password": true,
+            "relay_starttls": true,
+            "public_ip": "",
+            "diagnostic_probe_domain": "",
+            "limits": limits
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "clear relay password failed: {cleared}"
+    );
+    assert_eq!(cleared["data"]["relay_password_configured"], false);
+    assert_eq!(cleared["data"]["relay_host"], "");
+    assert!(cleared["data"]["public_ip"].is_null());
+    let (_, after_clear) = call(
+        &app,
+        Method::GET,
+        "/api/admin/mailboxes/inbound-config",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert!(after_clear["data"]["public_ip"].is_null());
+    let (status, bad) = call(
+        &app,
+        Method::PUT,
+        "/api/admin/mailboxes/delivery-config",
+        Some(&admin),
+        Some(json!({
+            "mode": "relay",
+            "hostname": "mail.runtime.test",
+            "default_from": "Hhzx Runtime <no-reply@runtime.test>",
+            "direct_port": 25,
+            "relay_host": "",
+            "relay_port": 587,
+            "relay_starttls": true,
+            "limits": limits
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "relay without host should fail: {bad}"
+    );
+
+    // Only admins with mailbox:manage can view or edit the runtime configuration.
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/admin/mailboxes/delivery-config",
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

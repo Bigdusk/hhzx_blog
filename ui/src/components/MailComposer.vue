@@ -18,11 +18,14 @@ import {
   EMOJI_OPTIONS,
   FONT_FAMILY_OPTIONS,
   FONT_SIZE_OPTIONS,
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_TOTAL_BYTES,
   attachmentSummary,
   buildLinkHref,
   describeSentResult,
   fileToBase64,
   formatBytes,
+  formatMegabyteLimit,
   planAttachmentAddition,
   readEditableText,
 } from '@/utils/mail'
@@ -35,8 +38,12 @@ const props = withDefaults(
     sending: boolean
     error?: string
     result?: SentMessageDetail | null
+    /** 后端 InboxPage.limits.outbound_max_attachments 下发；默认值仅作初始 fallback。 */
+    maxAttachments?: number
+    /** 后端 InboxPage.limits.outbound_max_total_mb * 1024 * 1024 下发。 */
+    maxTotalBytes?: number
   }>(),
-  { error: '', result: null },
+  { error: '', result: null, maxAttachments: MAX_ATTACHMENTS, maxTotalBytes: MAX_ATTACHMENT_TOTAL_BYTES },
 )
 
 const emit = defineEmits<{
@@ -67,7 +74,21 @@ const editorRef = ref<HTMLDivElement | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const dialogRef = ref<HTMLElement | null>(null)
 
-const attachmentStatusText = computed(() => attachmentSummary(attachments.value.length, attachmentTotalBytes.value))
+const effectiveMaxAttachments = computed(() => {
+  const value = props.maxAttachments
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : MAX_ATTACHMENTS
+})
+const effectiveMaxTotalBytes = computed(() => {
+  const value = props.maxTotalBytes
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : MAX_ATTACHMENT_TOTAL_BYTES
+})
+const attachmentMaxMegabytesLabel = computed(() => formatMegabyteLimit(effectiveMaxTotalBytes.value))
+const attachmentLimitHint = computed(
+  () => `最多 ${effectiveMaxAttachments.value} 个，合计不超过 ${attachmentMaxMegabytesLabel.value}`,
+)
+const attachmentStatusText = computed(() =>
+  attachmentSummary(attachments.value.length, attachmentTotalBytes.value, effectiveMaxTotalBytes.value),
+)
 const attachmentTotalBytes = computed(() => attachments.value.reduce((sum, item) => sum + item.size, 0))
 const hasReadingAttachment = computed(() => attachments.value.some((item) => item.reading))
 const sendDisabled = computed(() => props.sending || hasReadingAttachment.value)
@@ -1371,6 +1392,7 @@ async function addFiles(files: File[]) {
   const plan = planAttachmentAddition(
     attachments.value.map((item) => item.size),
     files.map((file) => ({ name: file.name, size: file.size })),
+    { maxAttachments: effectiveMaxAttachments.value, maxTotalBytes: effectiveMaxTotalBytes.value },
   )
   for (const warning of plan.warnings) message.warning(warning)
   if (plan.accepted.length === 0) return
@@ -2143,7 +2165,7 @@ defineExpose({ readDraft, reset, focusStart, addFiles })
             <button
               type="button"
               class="attachments-add-button"
-              title="再添加附件（最多 10 个，合计不超过 8 MB）"
+              :title="`再添加附件（${attachmentLimitHint}）`"
               :disabled="sending"
               @click="openFilePicker"
             >
@@ -2175,7 +2197,7 @@ defineExpose({ readDraft, reset, focusStart, addFiles })
             </li>
           </ul>
           <p v-else class="attachments-empty">
-            暂无附件。点击工具栏回形针或「添加文件」，也可以把文件拖到编辑区；单个及合计原始大小不超过 8 MB，最多 10 个。
+            暂无附件。点击工具栏回形针或「添加文件」，也可以把文件拖到编辑区；{{ attachmentLimitHint }}（原始大小）。
           </p>
         </div>
 

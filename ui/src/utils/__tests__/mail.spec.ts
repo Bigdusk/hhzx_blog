@@ -20,6 +20,7 @@ import {
   describeSentResult,
   fileToBase64,
   formatBytes,
+  formatMegabyteLimit,
   hasComposeContent,
   isSafeLinkHref,
   planAttachmentAddition,
@@ -179,6 +180,50 @@ describe('attachment helpers', () => {
     expect(base64).toBe('5L2g5aW9IG1haWw=')
     expect(base64.startsWith('data:')).toBe(false)
     expect(await fileToBase64(new File([], 'empty.txt', { type: 'text/plain' }))).toBe('')
+  })
+
+  it('honors backend-provided attachment count / total limits instead of hardcoded defaults', () => {
+    expect(formatMegabyteLimit()).toBe('8 MB')
+    expect(formatMegabyteLimit(1024 * 1024)).toBe('1 MB')
+    expect(formatMegabyteLimit(12 * 1024 * 1024)).toBe('12 MB')
+    expect(attachmentSummary(1, 512 * 1024, 1024 * 1024)).toBe('附件 1 个 · 合计 512.0 KB / 1 MB')
+    expect(attachmentSummary(2, 3 * 1024 * 1024, 12 * 1024 * 1024)).toBe('附件 2 个 · 合计 3.00 MB / 12 MB')
+
+    const oneMb = 1024 * 1024
+    const plan = planAttachmentAddition(
+      [],
+      [
+        { name: '已占 600K.bin', size: 600 * 1024 },
+        { name: '超出 1MB 上限.bin', size: 600 * 1024 },
+        { name: '小文件.txt', size: 10 * 1024 },
+        { name: '第三个.txt', size: 1 },
+      ],
+      { maxAttachments: 2, maxTotalBytes: oneMb },
+    )
+    expect(plan.accepted).toEqual([0, 2])
+    expect(plan.rejected.map((item) => [item.name, item.reason, item.message])).toEqual([
+      ['超出 1MB 上限.bin', 'size', '附件合计不能超过 1 MB'],
+      ['第三个.txt', 'count', '最多添加 2 个附件'],
+    ])
+    expect(plan.count).toBe(2)
+    expect(plan.totalBytes).toBe(610 * 1024)
+    expect(plan.warnings).toEqual([
+      '最多添加 2 个附件，已忽略：第三个.txt',
+      '附件合计不能超过 1 MB，已忽略：超出 1MB 上限.bin',
+    ])
+
+    const exactCustom = planAttachmentAddition([oneMb - 1], [{ name: '最后 1 字节.bin', size: 1 }], {
+      maxAttachments: 2,
+      maxTotalBytes: oneMb,
+    })
+    expect(exactCustom.accepted).toEqual([0])
+    expect(exactCustom.totalBytes).toBe(oneMb)
+    const overCustom = planAttachmentAddition([], [{ name: '超过 1MB.bin', size: oneMb + 1 }], {
+      maxAttachments: 2,
+      maxTotalBytes: oneMb,
+    })
+    expect(overCustom.accepted).toEqual([])
+    expect(overCustom.warnings[0]).toContain('附件合计不能超过 1 MB')
   })
 
   it('treats whitespace-only bodies as empty unless an attachment is present', () => {
