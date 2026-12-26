@@ -16,10 +16,13 @@
 
 - **真实收信**：`api/src/services/inbound_mail.rs` 的 Rust ESMTP 服务直接监听 TCP 25（Compose 为 `25 → api:2525`），不再经过 Postfix 或 Haraka。`RCPT TO` 实时查询 `mailboxes` 表，只接收状态为 `active` 的真实用户邮箱，拒绝未知地址与开放中继；支持多收件人独立副本、点转义、体积/人数/超时限制、HELO/EHLO 与标准 `220/250/354/550/552` 响应。
 - **真实发信（Lettre）**：`api/src/services/outbound_mail.rs` 使用 Lettre 构造并发送 MIME 邮件，支持两种外部投递：配置 `SMTP_HOST` 走认证 SMTP 中继；或 `MAIL_DIRECT_DELIVERY=true` 时用 hickory-resolver 查询收件域 MX，由 Lettre 直投 MX 的 25 端口。发往本域有效用户的邮件直接写入对方 `mail_messages`，不经过外部网络。
-- **每用户网页邮局**：每个绑定 `mailboxes` 的账号都有 `我的收件箱` 与 `已发送`。`POST /api/inbox/send` 以当前登录用户绑定的邮箱作为唯一 `From` 发信；`GET /api/inbox/sent`、`GET/DELETE /api/inbox/sent/{id}`、`POST /api/inbox/sent/{id}/retry` 管理发件记录。发件状态包含 `pending/outbox/sent/failed/bounced`，后台 worker 自动重试临时失败。
+- **完整写信体验**：每个绑定 `mailboxes` 的账号都有 `我的收件箱` 与 `已发送`。写信窗口参照桌面邮件客户端提供大字编辑区、段落/字体/字号/加粗斜体下划线删除线/颜色/高亮/列表/缩进/对齐/引用/代码块/链接/Emoji/撤销重做/清除格式等富文本工具，支持多选附件与拖拽上传、CC/BCC、发送回执。`POST /api/inbox/send` 以当前登录用户绑定的邮箱作为唯一 `From`，服务端 ammonia 白名单清洗富文本；Lettre 以 `multipart/alternative` + `multipart/mixed` 生成纯文本回退、HTML 正文与附件。附件单封最多 10 个、合计 8 MB，采用 SHA-256 内容寻址存储，收件箱/已发送/管理员视角可鉴权下载，删除元数据时按引用清理。
+- **发件记录与失败重试**：`GET /api/inbox/sent`、`GET/DELETE /api/inbox/sent/{id}`、`POST /api/inbox/sent/{id}/retry` 管理发件记录。发件状态包含 `pending/outbox/sent/failed/bounced`，后台 worker 自动重试临时失败。
+- **真实收发信诊断**：`POST /api/inbox/diagnostics` 与后台「检测收发信」按钮执行非模拟探测：本机 Rust ESMTP 的 220/EHLO/QUIT 协议握手、Lettre 中继或本域 MX 连通性、公网 MX:25 抽样，以及通过当前网络通道真实发送一封带唯一编号的测试邮件回自己的收件箱并校验入库。报告区分 `pass/warn/fail/skip`，不会把云服务器封锁的 Gmail/QQ 外发误报为可用；测试邮件会留在收件箱供检查或删除。
+- **入站附件**：MIME 入站解析同时解码并保存附件（单附件 ≤ 10 MB、单封最多保存 20 个、合计 ≤ 16 MB；超过部分仅保留正文），可在网页详情与管理员视角中下载。文件固定存放在 `UPLOAD_DIR/mail-attachments/<sha256前两位>/<sha256>`，元数据在 `mail_attachments` 表（迁移 V043）。
 - **系统通知同源发信**：注册验证、找回密码、订阅通知等系统邮件也由 Lettre 发出：有 `SMTP_HOST` 走中继，否则 `MAIL_DIRECT_DELIVERY=true` 走 MX 直投，未启用外发通道时仅进入 Outbox。
-- **部署配置**：关键环境变量为 `MAILBOX_DOMAIN`、`MAIL_HOSTNAME`、`MAIL_DEFAULT_FROM`、`INBOUND_SMTP_ENABLED/BIND/PORT/HOSTNAME`、`MAIL_DIRECT_DELIVERY`、`SMTP_HOST/PORT/USERNAME/PASSWORD/STARTTLS`。生产机还需要 MX/A、SPF、DKIM、DMARC、PTR 记录以及可用的出站 TCP 25（或中继账号）。
-- **当前协议范围**：纯 Rust 入站端口 25 为明文 ESMTP（不提供 IMAP/POP3/SMTP Submission/STARTTLS/附件下载）；网页端收信、站内用户互发与 Lettre 外发均为真实邮件格式。大附件、病毒查杀和智能反垃圾不在当前范围。
+- **部署配置**：关键环境变量为 `MAILBOX_DOMAIN`、`MAIL_HOSTNAME`、`MAIL_DEFAULT_FROM`、`MAIL_PUBLIC_IP`、`INBOUND_SMTP_ENABLED/BIND/PORT/HOSTNAME`、`MAIL_DIRECT_DELIVERY`、`SMTP_HOST/PORT/USERNAME/PASSWORD/STARTTLS`。后台「收信网关 → 上线检查清单」根据当前邮箱域名、MX 主机名与 `MAIL_PUBLIC_IP` 生成可直接粘贴的「记录类型 / 主机记录 / 记录值」：MX（@ → mail.hhzx.top，优先级 10）、A（mail → 191.124.153.54）、SPF TXT（@ → `v=spf1 ip4:191.124.153.54 ~all`）、DMARC TXT（_dmarc → `v=DMARC1; p=none; rua=mailto:admin@hhzx.top`）以及由 IP 服务商设置的 PTR（191.124.153.54 → mail.hhzx.top）。当前版本未实现 DKIM 签名，不提供伪造的 DKIM 公钥记录；改用中继时 SPF 需按中继商要求调整。公网外发仍需出站 TCP 25 可达或认证中继账号。
+- **当前协议范围**：纯 Rust 入站端口 25 为明文 ESMTP（不提供 IMAP/POP3/SMTP Submission/STARTTLS）；网页端收信、站内用户互发、富文本、附件下载与 Lettre 外发均为真实邮件格式。单封超大附件（出站 > 8 MB）、病毒查杀和智能反垃圾不在当前范围。
 
 ## 界面预览
 

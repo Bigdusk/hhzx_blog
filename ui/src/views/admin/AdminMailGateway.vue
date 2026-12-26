@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ArrowBackOutline,
   CheckmarkCircleOutline,
+  CopyOutline,
   RefreshOutline,
   SaveOutline,
   ServerOutline,
@@ -11,7 +12,7 @@ import {
 } from '@vicons/ionicons5'
 import { mailboxApi } from '@/api'
 import { message } from '@/utils/feedback'
-import type { InboundSettingsUpdate, InboundSettingsView, InboundTlsMode, MailboxPolicy } from '@/types'
+import type { DnsRecordGuide, InboundSettingsUpdate, InboundSettingsView, InboundTlsMode, MailboxPolicy } from '@/types'
 
 const router = useRouter()
 const loading = ref(false)
@@ -35,8 +36,34 @@ const form = reactive<{
 })
 
 const mailboxDomain = computed(() => policy.value?.domain || 'example.com')
-const mxHost = computed(() => form.hostname.trim() || `mail.${mailboxDomain.value}`)
 const formDisabled = computed(() => saving.value || loading.value || loadError.value || !status.value)
+// 上线检查清单完全以服务端返回的 dns_guide 为单一数据源，不在前端自行推导记录。
+const dnsGuide = computed<DnsRecordGuide[]>(() => status.value?.dns_guide ?? [])
+const copiedKey = ref('')
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+
+function dnsRecordKey(record: DnsRecordGuide, index: number): string {
+  return `${index}:${record.record_type}:${record.host}`
+}
+
+async function copyDnsValue(record: DnsRecordGuide, index: number) {
+  try {
+    const clipboard = navigator.clipboard
+    if (!clipboard || typeof clipboard.writeText !== 'function') return
+    await clipboard.writeText(record.value)
+    copiedKey.value = dnsRecordKey(record, index)
+    if (copiedTimer) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      copiedKey.value = ''
+    }, 1800)
+  } catch {
+    // 非安全上下文或用户拒绝剪贴板权限时静默失败，仍可手动选中记录值复制。
+  }
+}
+
+onBeforeUnmount(() => {
+  if (copiedTimer) clearTimeout(copiedTimer)
+})
 
 function normalizeTlsMode(value: string | null | undefined): InboundTlsMode {
   return value === 'mandatory' || value === 'disabled' ? value : 'opportunistic'
@@ -59,6 +86,7 @@ async function loadSettings() {
     status.value = inbound
     policy.value = mailboxPolicy
     applySettings(inbound)
+    copiedKey.value = ''
   } catch {
     // Do not let the default form values masquerade as a loaded configuration.
     loadError.value = true
@@ -109,6 +137,7 @@ async function saveSettings() {
     const updated = await mailboxApi.updateInboundConfig(payload)
     status.value = updated
     applySettings(updated)
+    copiedKey.value = ''
     message.success('收信设置已保存，内置 ESMTP 收信服务将立即应用新配置')
   } catch {
     // The HTTP interceptor displays server-side validation errors.
@@ -169,8 +198,7 @@ async function saveSettings() {
       </div>
     </section>
 
-    <div class="gateway-grid">
-      <div class="gateway-main">
+    <div class="gateway-main">
         <section class="admin-panel">
           <div class="panel-heading">
             <div>
@@ -249,38 +277,115 @@ async function saveSettings() {
             <p>纯 Rust 内置 ESMTP 收信服务当前只提供明文 SMTP 会话，尚未实现 STARTTLS；本页不提供证书上传、TLS 模式选择或自签证书生成，保存设置时也不会改动已有证书数据。请在网络层保护 MTA 到本服务的链路，并等待后续版本提供传输加密配置能力。</p>
           </div>
         </section>
-      </div>
+      <section class="admin-panel guide-panel" aria-labelledby="dns-guide-title">
+        <div class="panel-heading guide-heading">
+          <div>
+            <p class="eyebrow">DNS &amp; NETWORK</p>
+            <h2 id="dns-guide-title">上线检查清单</h2>
+            <p class="guide-intro">
+              以下记录由服务端根据当前邮箱域名、收信主机名与服务器公网 IP 生成，请逐条到域名服务商与反向解析控制台配置。
+              <template v-if="status?.public_ip">当前服务器公网 IP：<code>{{ status.public_ip }}</code>。</template>
+            </p>
+          </div>
+          <div v-if="status" class="guide-domain">
+            <small>当前邮箱域</small>
+            <code>{{ policy?.domain || mailboxDomain }}</code>
+          </div>
+        </div>
 
-      <aside class="gateway-aside">
-        <section class="admin-panel guide-panel">
-          <p class="eyebrow">DNS &amp; NETWORK</p>
-          <h2>上线检查清单</h2>
-          <p class="guide-intro">邮件域名在「邮箱管理 → 注册自动分配规则」中设置；以下记录由收信网关配置生成，保存后请到域名服务商处配置。</p>
-          <div class="dns-record">
-            <span>MX 记录</span>
-            <code>{{ mailboxDomain }} → {{ mxHost }}（优先级 10）</code>
-            <small>把该域名的外部邮件交给纯 Rust 内置 ESMTP 收信服务。</small>
+        <div class="dns-table-wrap">
+          <table class="dns-table" aria-label="DNS 与 PTR 上线记录">
+            <colgroup>
+              <col class="col-type" />
+              <col class="col-host" />
+              <col class="col-value" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">记录类型</th>
+                <th scope="col">主机记录</th>
+                <th scope="col">记录值</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(record, index) in dnsGuide"
+                :key="`${record.record_type}-${record.host}-${index}`"
+                class="dns-row"
+              >
+                <td class="dns-type-cell">
+                  <span class="dns-type">{{ record.record_type }}</span>
+                </td>
+                <td class="dns-host-cell">
+                  <code class="dns-host">{{ record.host }}</code>
+                </td>
+                <td class="dns-value-cell">
+                  <div class="dns-value-line">
+                    <code class="dns-value">{{ record.value }}</code>
+                    <button
+                      type="button"
+                      class="copy-button"
+                      :class="{ copied: copiedKey === dnsRecordKey(record, index) }"
+                      :title="`复制 ${record.record_type} 记录值：${record.value}`"
+                      :aria-label="`复制 ${record.record_type} ${record.host} 记录值`"
+                      @click="copyDnsValue(record, index)"
+                    >
+                      <n-icon :size="15" :component="CopyOutline" aria-hidden="true" />
+                      {{ copiedKey === dnsRecordKey(record, index) ? '已复制' : '复制' }}
+                    </button>
+                  </div>
+                  <small v-if="record.note" class="dns-note">{{ record.note }}</small>
+                </td>
+              </tr>
+              <tr v-if="dnsGuide.length === 0">
+                <td colspan="3" class="dns-empty">
+                  {{
+                    loading
+                      ? '正在读取服务端生成的 DNS 检查清单…'
+                      : loadError
+                        ? '无法加载 DNS 检查清单，请重试加载收信配置。'
+                        : '服务端暂未生成 DNS 记录。请确认邮箱域名与收信主机名已配置，然后刷新或重新保存收信配置。'
+                  }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="guide-callouts">
+          <p class="dkim-note" role="note">
+            <strong>DKIM 与 SPF 说明：</strong>
+            当前版本未实现 DKIM 签名，暂不添加 DKIM 公钥记录；改用 SMTP 中继时 SPF 按中继商要求调整。
+          </p>
+          <p class="spf-note" role="note">
+            若使用本站公网 IP 直接收信，请保持上表的 SPF、DMARC 与 PTR 记录一致；修改收信主机名并保存后，上表会随服务端返回的配置即时更新。
+          </p>
+        </div>
+
+        <div class="network-notes">
+          <div class="network-note">
+            <span class="network-note-icon"><n-icon :size="19" :component="ServerOutline" aria-hidden="true" /></span>
+            <div>
+              <strong>公网入站端口：TCP 25 → 内置 ESMTP 收信服务</strong>
+              <p>内置 ESMTP 收信服务由纯 Rust 实现并直接监听 25 端口；请在防火墙与安全组放行公网 TCP 25 入站，若通过容器部署还需把宿主机 25 端口映射到服务的监听端口。</p>
+            </div>
           </div>
-          <div class="dns-record">
-            <span>A / AAAA 记录</span>
-            <code>{{ mxHost }} → 服务器公网 IP</code>
-            <small>建议同时设置 PTR 反向解析，提升投递信誉。</small>
+          <div class="network-note">
+            <span class="network-note-icon"><n-icon :size="19" :component="ShieldCheckmarkOutline" aria-hidden="true" /></span>
+            <div>
+              <strong>保存后立即生效</strong>
+              <p>保存后收信服务立即应用新配置，无需重启 API 进程；新邮箱、停用邮箱由内置 ESMTP 收信服务动态查询邮箱目录实时生效。</p>
+            </div>
           </div>
-          <div class="dns-record">
-            <span>公网入站端口</span>
-            <code>TCP 25 → 内置 ESMTP 收信服务</code>
-            <small>内置 ESMTP 收信服务由纯 Rust 实现并直接监听 25 端口；请在防火墙与安全组放行，若通过容器部署还需把宿主机 25 端口映射到服务的监听端口。</small>
+          <div class="network-note">
+            <span class="network-note-icon"><n-icon :size="19" :component="CheckmarkCircleOutline" aria-hidden="true" /></span>
+            <div>
+              <strong>发信与收信分离</strong>
+              <p>这里只配置外部 → 站内的收信。外发邮件由 Lettre 负责（后端可配置 MX 直投或 SMTP 中继），本页不配置外发通道；验证码、找回密码、订阅通知等系统邮件同样按后端发信配置发送。</p>
+            </div>
           </div>
-          <div class="dns-record">
-            <span>发信与收信分离</span>
-            <small>这里只配置外部 → 站内的收信。外发邮件由 Lettre 负责（后端可配置 MX 直投或 SMTP 中继），本页不配置外发通道；验证码、找回密码、订阅通知等系统邮件同样按后端发信配置发送。</small>
-          </div>
-          <div class="sync-note">
-            <n-icon :size="18" :component="ShieldCheckmarkOutline" />
-            <span>保存后收信服务立即应用新配置，无需重启 API 进程；新邮箱、停用邮箱由内置 ESMTP 收信服务动态查询邮箱目录实时生效。</span>
-          </div>
-        </section>
-      </aside>
+        </div>
+      </section>
     </div>
   </div>
 </template>
@@ -427,17 +532,11 @@ async function saveSettings() {
   background: var(--accent-soft);
 }
 
-.gateway-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.38fr) minmax(300px, 0.72fr);
-  gap: 20px;
-  align-items: start;
-}
-
 .gateway-main {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  min-width: 0;
 }
 
 .panel-heading {
@@ -559,87 +658,293 @@ async function saveSettings() {
   line-height: 1.75;
 }
 
-.gateway-aside {
-  position: sticky;
-  top: 100px;
-}
-
 .guide-panel {
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 14px;
+  min-width: 0;
+}
+
+.guide-heading {
+  align-items: flex-start;
+  margin-bottom: 2px;
+}
+
+.guide-heading > div:first-child {
+  min-width: 0;
 }
 
 .guide-panel h2 {
-  margin: 0;
+  margin: 5px 0 0;
   font-family: var(--font-serif);
   font-size: 21px;
 }
 
 .guide-intro {
-  margin: 0 0 4px;
+  max-width: 880px;
+  margin: 6px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.75;
 }
 
-.dns-record {
+.guide-intro code,
+.guide-domain code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.guide-domain {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 11px 12px;
+  flex-shrink: 0;
+  gap: 3px;
+  padding: 8px 12px;
   border: 1px solid var(--line);
   border-radius: 11px;
   background: var(--surface-soft);
 }
 
-.dns-record > span {
+.guide-domain small {
   color: var(--muted);
-  font-size: 11px;
-  font-weight: 750;
-  letter-spacing: 0.04em;
-}
-
-.dns-record code {
-  color: var(--accent-strong);
-  font-family: var(--font-mono);
   font-size: 11.5px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
 }
 
-.dns-record small {
+.dns-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--surface);
+}
+
+.dns-table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.dns-table .col-type {
+  width: 118px;
+}
+
+.dns-table .col-host {
+  width: 190px;
+}
+
+.dns-table .col-value {
+  width: auto;
+}
+
+.dns-table th {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-soft);
+  background: var(--surface-soft);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.dns-table td {
+  padding: 13px 14px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.dns-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.dns-table tbody tr:hover td {
+  background: color-mix(in srgb, var(--accent-soft) 22%, transparent);
+}
+
+.dns-type {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 52px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+}
+
+.dns-host {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.dns-value-cell {
+  min-width: 0;
+}
+
+.dns-value-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.dns-value {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: all;
+}
+
+.copy-button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  color: var(--text-soft);
+  background: var(--surface);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 750;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+
+.copy-button:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.copy-button:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.copy-button.copied {
+  border-color: color-mix(in srgb, var(--success) 42%, var(--line));
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 9%, var(--surface));
+}
+
+.dns-note {
+  display: block;
+  margin-top: 4px;
   color: var(--muted);
   font-size: 11.5px;
   line-height: 1.65;
 }
 
-.sync-note {
+.dns-empty {
+  padding: 28px 16px !important;
+  color: var(--muted) !important;
+  font-size: 12.5px;
+  line-height: 1.75;
+  text-align: center !important;
+  background: transparent !important;
+}
+
+.guide-callouts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dkim-note,
+.spf-note {
+  margin: 0;
+  padding: 11px 13px;
+  border-radius: 11px;
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+
+.dkim-note {
+  border: 1px dashed color-mix(in srgb, var(--accent) 48%, var(--line-strong));
+  color: var(--text-soft);
+  background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
+}
+
+.dkim-note strong {
+  color: var(--text);
+}
+
+.spf-note {
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: var(--surface-soft);
+}
+
+.network-notes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.network-note {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  margin-top: 4px;
-  padding: 11px 12px;
-  border-radius: 11px;
+  gap: 9px;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+
+.network-note-icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
   color: var(--accent-strong);
   background: var(--accent-soft);
+}
+
+.network-note strong {
+  display: block;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.network-note p {
+  margin: 4px 0 0;
+  color: var(--muted);
   font-size: 11.5px;
-  font-weight: 650;
   line-height: 1.7;
 }
 
-.sync-note .n-icon {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-@media (max-width: 1080px) {
-  .gateway-grid {
+@media (max-width: 1020px) {
+  .network-notes {
     grid-template-columns: 1fr;
-  }
-
-  .gateway-aside {
-    position: static;
   }
 }
 
@@ -659,6 +964,26 @@ async function saveSettings() {
 
   .limits-grid {
     grid-template-columns: 1fr;
+  }
+
+  .guide-heading {
+    flex-direction: column;
+  }
+
+  .guide-domain {
+    width: 100%;
+  }
+
+  .dns-table {
+    min-width: 640px;
+  }
+
+  .dns-table .col-type {
+    width: 96px;
+  }
+
+  .dns-table .col-host {
+    width: 140px;
   }
 }
 </style>

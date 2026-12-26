@@ -14,7 +14,7 @@ use crate::{
     entity::mail_messages,
     error::{AppError, AppResult},
     services::{
-        mailboxes as mailbox_service,
+        mail_attachments as attachment_service, mailboxes as mailbox_service,
         mta_settings::{self, InboundRuntimeConfig},
     },
     state::AppState,
@@ -38,6 +38,7 @@ pub struct ParsedInboundMessage {
     pub body_html: Option<String>,
     pub preview: String,
     pub attachment_names: Vec<String>,
+    pub attachments: Vec<attachment_service::NewAttachment>,
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -91,7 +92,7 @@ fn parse_from_header(raw: &str) -> (Option<String>, String) {
     (None, trimmed.to_string())
 }
 
-fn html_to_text(html: &str) -> String {
+pub(crate) fn html_to_text(html: &str) -> String {
     let mut output = String::new();
     // Scan linearly and keep a single lowercase copy for tag lookups. In particular, remember when
     // no closing '>' remains anywhere in the input so a flood of unmatched '<' cannot turn the
@@ -193,10 +194,19 @@ fn collect_body_parts(
     texts: &mut Vec<String>,
     htmls: &mut Vec<String>,
     attachment_names: &mut Vec<String>,
+    attachments: &mut Vec<attachment_service::NewAttachment>,
+    stored_attachment_bytes: &mut usize,
 ) {
     if !part.subparts.is_empty() {
         for subpart in &part.subparts {
-            collect_body_parts(subpart, texts, htmls, attachment_names);
+            collect_body_parts(
+                subpart,
+                texts,
+                htmls,
+                attachment_names,
+                attachments,
+                stored_attachment_bytes,
+            );
         }
         return;
     }
@@ -210,11 +220,32 @@ fn collect_body_parts(
     let is_attachment =
         matches!(disposition.disposition, DispositionType::Attachment) || filename.is_some();
     if is_attachment {
-        if let Some(name) = filename {
-            let name = collapse_whitespace(&name);
-            if !name.is_empty() {
-                attachment_names.push(truncate_chars(&name, 160));
-            }
+        let fallback_name = format!("attachment-{}.bin", attachments.len() + 1);
+        let cleaned_name = filename
+            .as_deref()
+            .map(collapse_whitespace)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(fallback_name);
+        let display_name = truncate_chars(&cleaned_name, 160);
+        if !display_name.is_empty() {
+            attachment_names.push(display_name);
+        }
+        // Decode the transfer encoding, while refusing to persist attachments that would make
+        // external mail an unbounded disk-filling primitive. Bounded messages above the limit
+        // remain readable; only the attachment payload is omitted.
+        if attachments.len() < attachment_service::MAX_INBOUND_ATTACHMENTS
+            && let Ok(data) = part.get_body_raw()
+            && let Some(normalized) = attachment_service::inbound_attachment(
+                filename.as_deref(),
+                &content_type,
+                data,
+                attachments.len(),
+            )
+            && stored_attachment_bytes.saturating_add(normalized.data.len())
+                <= attachment_service::MAX_INBOUND_TOTAL_BYTES
+        {
+            *stored_attachment_bytes += normalized.data.len();
+            attachments.push(normalized);
         }
         return;
     }
@@ -242,6 +273,8 @@ pub fn parse_inbound_message(raw: &[u8]) -> ParsedInboundMessage {
     let mut body_text = String::new();
     let mut body_html = None;
     let mut attachment_names = Vec::new();
+    let mut attachments = Vec::new();
+    let mut stored_attachment_bytes = 0usize;
 
     if let Ok(parsed) = parse_mail(raw) {
         let headers = parsed.get_headers();
@@ -256,7 +289,14 @@ pub fn parse_inbound_message(raw: &[u8]) -> ParsedInboundMessage {
 
         let mut texts = Vec::new();
         let mut htmls = Vec::new();
-        collect_body_parts(&parsed, &mut texts, &mut htmls, &mut attachment_names);
+        collect_body_parts(
+            &parsed,
+            &mut texts,
+            &mut htmls,
+            &mut attachment_names,
+            &mut attachments,
+            &mut stored_attachment_bytes,
+        );
         body_text = texts
             .into_iter()
             .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"))
@@ -305,6 +345,7 @@ pub fn parse_inbound_message(raw: &[u8]) -> ParsedInboundMessage {
         body_html: body_html.map(|value| truncate_utf8_bytes(&value, BODY_STORAGE_BYTE_LIMIT)),
         preview,
         attachment_names,
+        attachments,
     }
 }
 
@@ -338,6 +379,13 @@ async fn store_message(
     } else {
         truncate_chars(envelope_sender, 320)
     };
+    // Persist content-addressed blobs before opening the database transaction. Download metadata
+    // is added per recipient inside that transaction so failures cannot leave an orphan row.
+    let mut stored_attachments = Vec::with_capacity(parsed.attachments.len());
+    for attachment in &parsed.attachments {
+        let storage_key = attachment_service::store_blob(state, &attachment.data).await?;
+        stored_attachments.push((attachment.clone(), storage_key));
+    }
     let txn = state.db.begin().await?;
     let mut ids = Vec::with_capacity(recipients.len());
     for recipient in recipients {
@@ -360,6 +408,7 @@ async fn store_message(
         }
         .insert(&txn)
         .await?;
+        attachment_service::bind_to_inbox(&txn, created.id, &stored_attachments).await?;
         ids.push(created.id);
     }
     txn.commit().await?;
@@ -961,6 +1010,10 @@ mod tests {
         assert!(!parsed.body_text.contains("alert"));
         assert!(!parsed.body_text.contains("color"));
         assert_eq!(parsed.attachment_names, vec!["report.pdf".to_string()]);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "report.pdf");
+        assert_eq!(parsed.attachments[0].content_type, "application/pdf");
+        assert_eq!(parsed.attachments[0].data, b"%PDF-1.4\n");
         assert!(parsed.preview.contains("Hello"));
     }
 

@@ -136,6 +136,9 @@ pub struct Config {
     pub mail_hostname: String,
     /// Default From header for system mail when no SMTP relay sender address is configured.
     pub mail_default_from: String,
+    /// Public IPv4/IPv6 address of this mail server, used only to render concrete DNS guidance.
+    /// Set `MAIL_PUBLIC_IP` in production; never used for routing decisions.
+    pub mail_public_ip: Option<String>,
     /// Shared file where the API publishes admin-editable MTA settings for the bundled Postfix
     /// watcher. `None` disables file publishing (useful for tests and standalone API runs).
     pub mta_runtime_file: Option<PathBuf>,
@@ -418,6 +421,17 @@ impl Config {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| format!("Hhzx Blog <no-reply@{}>", mailbox.domain));
+        let mail_public_ip = env::var("MAIL_PUBLIC_IP")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                value
+                    .parse::<std::net::IpAddr>()
+                    .map(|address| address.to_string())
+                    .map_err(|_| anyhow::anyhow!("MAIL_PUBLIC_IP 必须是合法的 IPv4 或 IPv6 地址"))
+            })
+            .transpose()?;
         let auto_submit = env_bool("SEO_AUTO_SUBMIT", true)?;
         let indexnow_enabled = env_bool("INDEXNOW_ENABLED", true)?;
         let indexnow_key = match env::var("INDEXNOW_KEY")
@@ -580,6 +594,7 @@ impl Config {
             mail_direct_mx_override,
             mail_hostname,
             mail_default_from,
+            mail_public_ip,
             mta_runtime_file,
             setup_token,
         })

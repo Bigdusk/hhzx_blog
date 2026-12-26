@@ -7,6 +7,8 @@ pub mod inbound_mail;
 pub mod index_check;
 pub mod jobs;
 pub mod mail;
+pub mod mail_attachments;
+pub mod mail_diagnostics;
 pub mod mailboxes;
 pub mod metrics;
 pub mod mta_settings;

@@ -114,14 +114,7 @@ test('inbound email is stored and readable in the sanitized inbox views', async 
   await expect(modal).toBeVisible()
   await expect(modal).toContainText('E2E Sender <e2e@example.com>')
   await expect(modal).toContainText('hhzx@hhzx.local')
-  // Plain-text view is derived from the HTML part, excluding scripts and style blocks.
-  await expect(modal.locator('.mail-text-body')).toContainText('收件箱端到端测试')
-  await expect(modal.locator('.mail-text-body')).toContainText('Hello inbox')
-  await expect(modal.locator('.mail-text-body')).not.toContainText('window.__mail_xss')
-  expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__mail_xss)).toBeUndefined()
-
-  // The optional HTML view is sanitized before rendering.
-  await modal.getByRole('button', { name: '网页视图' }).click()
+  // Rich HTML is the default view when body_html exists and is sanitized before rendering.
   const htmlBody = modal.locator('.mail-html-body')
   await expect(htmlBody).toBeVisible()
   await expect(htmlBody).toContainText('收件箱端到端测试')
@@ -130,7 +123,18 @@ test('inbound email is stored and readable in the sanitized inbox views', async 
   expect(await htmlBody.locator('script').count()).toBe(0)
   expect(await htmlBody.locator('img').count()).toBe(0)
   expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__mail_xss)).toBeUndefined()
-  await expect(modal.locator('.mail-safety-note')).toContainText('不会自动加载远程图片或跟踪像素')
+  await expect(modal.locator('.mail-safety-note')).toContainText('不会自动加载远程资源或跟踪像素')
+
+  // The original plain-text / HTML switch is kept; plain-text view still excludes scripts and style blocks.
+  await modal.getByRole('button', { name: '纯文本', exact: true }).click()
+  const textBody = modal.locator('.mail-text-body')
+  await expect(textBody).toBeVisible()
+  await expect(textBody).toContainText('收件箱端到端测试')
+  await expect(textBody).toContainText('Hello inbox')
+  await expect(textBody).not.toContainText('window.__mail_xss')
+  await modal.getByRole('button', { name: '网页视图', exact: true }).click()
+  await expect(modal.locator('.mail-html-body')).toBeVisible()
+  expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__mail_xss)).toBeUndefined()
 
   await modal.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(modal).toBeHidden()
@@ -190,7 +194,7 @@ test('a signed-in user can compose mail and manage the Sent folder', async ({ pa
   await expect(page.getByRole('tab', { name: '已发送', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '写邮件', exact: true })).toBeVisible()
 
-  const composeModal = page.locator('.n-modal').filter({ has: page.locator('.compose-body') })
+  const composeModal = page.locator('.mail-composer')
   const sentDetailModal = page.locator('.n-modal').filter({ has: page.locator('.sent-detail') })
 
   // Send to self: local delivery succeeds in every delivery mode.
@@ -198,11 +202,15 @@ test('a signed-in user can compose mail and manage the Sent folder', async ({ pa
   const localBody = `Hello from the compose window ${suffix}.`
   await page.getByRole('button', { name: '写邮件', exact: true }).click()
   await expect(composeModal).toBeVisible()
+  await expect(composeModal.locator('.compose-title')).toHaveText('新邮件')
+  await expect(composeModal.locator('.compose-sender-row')).toContainText(address)
   await composeModal.getByLabel('收件人', { exact: true }).fill(address)
+  await composeModal.getByRole('button', { name: '添加抄送', exact: true }).click()
+  await composeModal.getByRole('button', { name: '添加密送', exact: true }).click()
   await composeModal.getByLabel('抄送', { exact: true }).fill('')
   await composeModal.getByLabel('密送', { exact: true }).fill('')
   await composeModal.getByLabel('主题', { exact: true }).fill(localSubject)
-  await composeModal.getByLabel('正文', { exact: true }).fill(localBody)
+  await composeModal.getByRole('textbox', { name: '正文', exact: true }).fill(localBody)
   await composeModal.getByRole('button', { name: '发送', exact: true }).click()
 
   await expect(composeModal.locator('.compose-result')).toContainText('已发送')
@@ -233,7 +241,7 @@ test('a signed-in user can compose mail and manage the Sent folder', async ({ pa
   await expect(sentDetailModal).toContainText('密送')
   await expect(sentDetailModal).toContainText('状态')
   await expect(sentDetailModal).toContainText('已发送')
-  await expect(sentDetailModal.locator('.mail-text-body')).toContainText(localBody)
+  await expect(sentDetailModal.locator('.mail-html-body')).toContainText(localBody)
   await sentDetailModal.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(sentDetailModal).toBeHidden()
 
@@ -270,10 +278,12 @@ test('a signed-in user can compose mail and manage the Sent folder', async ({ pa
     await page.getByRole('button', { name: '写邮件', exact: true }).click()
     await expect(composeModal).toBeVisible()
     await composeModal.getByLabel('收件人', { exact: true }).fill(`${to1}, ${to2}`)
+    await composeModal.getByRole('button', { name: '添加抄送', exact: true }).click()
+    await composeModal.getByRole('button', { name: '添加密送', exact: true }).click()
     await composeModal.getByLabel('抄送', { exact: true }).fill(`${cc1}; ${cc2}`)
     await composeModal.getByLabel('密送', { exact: true }).fill(`${bcc1} ${bcc2}`)
     await composeModal.getByLabel('主题', { exact: true }).fill(externalSubject)
-    await composeModal.getByLabel('正文', { exact: true }).fill('Outbox-only delivery check.')
+    await composeModal.getByRole('textbox', { name: '正文', exact: true }).fill('Outbox-only delivery check.')
     await composeModal.getByRole('button', { name: '发送', exact: true }).click()
 
     const outboxResult = composeModal.locator('.compose-result')
@@ -321,7 +331,7 @@ test('a signed-in user can compose mail and manage the Sent folder', async ({ pa
     await expect(sentDetailModal).toContainText(bcc1)
     await expect(sentDetailModal).toContainText('已写入发件箱/待投递')
     await expect(sentDetailModal).toContainText('服务器未配置外发通道，仅本站用户可收到')
-    await expect(sentDetailModal.locator('.mail-text-body')).toContainText('Outbox-only delivery check.')
+    await expect(sentDetailModal.locator('.mail-html-body')).toContainText('Outbox-only delivery check.')
     await sentDetailModal.getByRole('button', { name: '关闭', exact: true }).click()
     await expect(sentDetailModal).toBeHidden()
 

@@ -4,31 +4,47 @@ import { useRoute, useRouter } from 'vue-router'
 import { NButton, NSpace, NTag, type DataTableColumns } from 'naive-ui'
 import {
   ArrowBackOutline,
+  AttachOutline,
   CheckmarkDoneOutline,
+  CheckmarkCircleOutline,
+  CloseCircleOutline,
   CreateOutline,
+  DownloadOutline,
   MailOpenOutline,
   PaperPlaneOutline,
+  PulseOutline,
   RefreshOutline,
+  RemoveCircleOutline,
   SearchOutline,
   TrashOutline,
+  WarningOutline,
 } from '@vicons/ionicons5'
 import { inboxApi } from '@/api'
+import MailComposer from '@/components/MailComposer.vue'
 import { useAuthStore } from '@/stores/auth'
 import { dialog, message } from '@/utils/feedback'
 import { formatDateTime } from '@/utils/format'
 import {
   canRetrySent,
   deliveryModeMeta,
+  diagnosticCheckMeta,
+  diagnosticStatusMeta,
   describeSentResult,
+  formatBytes,
+  hasComposeContent,
   parseMailAddresses,
   sentStatusMeta,
+  triggerBlobDownload,
 } from '@/utils/mail'
 import { sanitizeEmailHtml } from '@/utils/sanitize'
 import type {
   DeliveryMode,
+  DiagnosticReport,
   InboxMessageDetail,
   InboxMessageSummary,
   InboxPage,
+  MailAttachment,
+  SendMailPayload,
   SentMessageDetail,
   SentMessageSummary,
   SentMessageStatus,
@@ -93,9 +109,16 @@ const showSentHtml = ref(false)
 const showCompose = ref(false)
 const sending = ref(false)
 const composeError = ref('')
-const composeForm = reactive({ to: '', cc: '', bcc: '', subject: '', body_text: '' })
+const composerRef = ref<InstanceType<typeof MailComposer> | null>(null)
 const sendResult = ref<SentMessageDetail | null>(null)
 const lastSendResult = ref<SentMessageDetail | null>(null)
+
+const downloadingAttachment = ref<string | null>(null)
+
+const showDiagnostics = ref(false)
+const diagnosing = ref(false)
+const diagnosticReport = ref<DiagnosticReport | null>(null)
+const diagnosticError = ref('')
 
 let listGeneration = 0
 let sentGeneration = 0
@@ -103,6 +126,7 @@ let detailGeneration = 0
 let sentDetailGeneration = 0
 let sendGeneration = 0
 let scopeEpoch = 0
+let diagnosticGeneration = 0
 
 const scopeMailboxId = computed<number | null>(() => {
   if (!auth.hasPermission('mailbox:manage')) return null
@@ -136,6 +160,26 @@ const lastSendResultInfo = computed(() =>
   lastSendResult.value ? describeSentResult(lastSendResult.value.status, lastSendResult.value.error) : null,
 )
 
+const DIAGNOSTIC_TONE_ICONS = {
+  success: CheckmarkCircleOutline,
+  warning: WarningOutline,
+  error: CloseCircleOutline,
+  neutral: RemoveCircleOutline,
+} as const
+
+const diagnosticMeta = computed(() => {
+  const meta = diagnosticStatusMeta(diagnosticReport.value?.status)
+  return { ...meta, icon: DIAGNOSTIC_TONE_ICONS[meta.tone] }
+})
+const hasTestMessage = computed(
+  () => diagnosticReport.value?.test_message_id !== null && diagnosticReport.value?.test_message_id !== undefined,
+)
+
+function diagnosticCheckView(status: string | null | undefined) {
+  const meta = diagnosticCheckMeta(status)
+  return { ...meta, icon: DIAGNOSTIC_TONE_ICONS[meta.tone] }
+}
+
 const sentStatusOptions = [
   { label: '全部状态', value: '' },
   { label: '已发送', value: 'sent' },
@@ -160,13 +204,6 @@ const sentPagination = computed(() => ({
   pageSlot: 5,
 }))
 const currentRefreshing = computed(() => (viewingSent.value ? sentLoading.value : loading.value))
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '—'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
-}
 
 async function loadMessages() {
   const generation = ++listGeneration
@@ -235,6 +272,9 @@ watch(scopeMailboxId, () => {
   detail.value = null
   showSentDetail.value = false
   sentDetail.value = null
+  showDiagnostics.value = false
+  resetDiagnostics()
+  downloadingAttachment.value = null
   activeTab.value = 'inbox'
   sending.value = false
   showCompose.value = false
@@ -291,7 +331,7 @@ function dismissLastSendResult() {
   lastSendResult.value = null
 }
 
-async function openDetail(row: InboxMessageSummary) {
+async function openDetail(row: Pick<InboxMessageSummary, 'id'>) {
   const generation = ++detailGeneration
   const adminScope = isAdminScope.value
   const mailboxId = scopeMailboxId.value
@@ -301,12 +341,56 @@ async function openDetail(row: InboxMessageSummary) {
       : await inboxApi.get(row.id)
     if (generation !== detailGeneration) return
     detail.value = result
-    showHtml.value = false
+    // 有 HTML 正文时默认展示排版后的富文本，仍可在详情中切回纯文本。
+    showHtml.value = Boolean(result.body_html)
     showDetail.value = true
     // Opening marks the message as read; reload the list and unread counter in the background.
     await loadMessages()
   } catch {
     // The HTTP interceptor displays the error.
+  }
+}
+
+function attachmentKey(kind: 'inbox' | 'sent', messageId: number, attachmentId: number): string {
+  return `${kind}:${messageId}:${attachmentId}`
+}
+
+async function downloadInboxAttachment(attachment: MailAttachment) {
+  const current = detail.value
+  if (!current || downloadingAttachment.value !== null) return
+  const key = attachmentKey('inbox', current.id, attachment.id)
+  const adminScope = isAdminScope.value
+  const mailboxId = scopeMailboxId.value
+  const epoch = scopeEpoch
+  downloadingAttachment.value = key
+  try {
+    // 管理员查看他人邮箱时必须走管理员专属下载接口，不能落到当前管理员自己的附件路由。
+    const blob = adminScope
+      ? await inboxApi.adminDownloadAttachment(mailboxId as number, current.id, attachment.id)
+      : await inboxApi.downloadInboxAttachment(current.id, attachment.id)
+    if (epoch !== scopeEpoch) return
+    triggerBlobDownload(blob, attachment.filename)
+  } catch {
+    // HTTP 拦截器已经提示失败，这里保持页面状态并允许重试。
+  } finally {
+    if (downloadingAttachment.value === key) downloadingAttachment.value = null
+  }
+}
+
+async function downloadSentAttachment(attachment: MailAttachment) {
+  const current = sentDetail.value
+  if (!current || downloadingAttachment.value !== null || isAdminScope.value) return
+  const key = attachmentKey('sent', current.id, attachment.id)
+  const epoch = scopeEpoch
+  downloadingAttachment.value = key
+  try {
+    const blob = await inboxApi.downloadSentAttachment(current.id, attachment.id)
+    if (epoch !== scopeEpoch) return
+    triggerBlobDownload(blob, attachment.filename)
+  } catch {
+    // HTTP 拦截器已经提示失败，这里保持页面状态并允许重试。
+  } finally {
+    if (downloadingAttachment.value === key) downloadingAttachment.value = null
   }
 }
 
@@ -354,11 +438,7 @@ async function markAllRead() {
 }
 
 function resetComposeForm() {
-  composeForm.to = ''
-  composeForm.cc = ''
-  composeForm.bcc = ''
-  composeForm.subject = ''
-  composeForm.body_text = ''
+  composerRef.value?.reset()
   composeError.value = ''
 }
 
@@ -370,6 +450,7 @@ function openCompose() {
   lastSendResult.value = null
   resetComposeForm()
   showCompose.value = true
+  void composerRef.value?.focusStart()
 }
 
 function closeCompose() {
@@ -383,6 +464,7 @@ function continueCompose() {
   sendResult.value = null
   composeError.value = ''
   resetComposeForm()
+  void composerRef.value?.focusStart()
 }
 
 // Modal can also be dismissed with the close icon / ESC / mask when no send is in flight.
@@ -395,16 +477,23 @@ watch(showCompose, (visible) => {
 
 async function submitCompose() {
   if (sending.value || !canCompose.value || sendResult.value) return
-  const to = parseMailAddresses(composeForm.to)
-  const cc = parseMailAddresses(composeForm.cc)
-  const bcc = parseMailAddresses(composeForm.bcc)
+  const draft = composerRef.value?.readDraft()
+  if (!draft) return
+  const to = parseMailAddresses(draft.to)
+  const cc = parseMailAddresses(draft.cc)
+  const bcc = parseMailAddresses(draft.bcc)
   if (to.length === 0) {
     composeError.value = '请至少填写一个收件人地址'
     message.warning(composeError.value)
     return
   }
-  if (!composeForm.body_text.trim()) {
-    composeError.value = '请填写邮件正文'
+  if (draft.attachments.some((item) => item.reading)) {
+    composeError.value = '附件仍在读取中，请稍候再发送'
+    message.warning(composeError.value)
+    return
+  }
+  if (!hasComposeContent(draft.bodyText, draft.attachments.length)) {
+    composeError.value = '请填写邮件正文或添加附件'
     message.warning(composeError.value)
     return
   }
@@ -412,13 +501,20 @@ async function submitCompose() {
   const generation = ++sendGeneration
   sending.value = true
   try {
-    const result = await inboxApi.send({
+    const payload: SendMailPayload = {
       to,
       cc,
       bcc,
-      subject: composeForm.subject.trim(),
-      body_text: composeForm.body_text,
-    })
+      subject: draft.subject.trim(),
+      body_text: draft.bodyText,
+      body_html: draft.bodyHtml,
+      attachments: draft.attachments.map((item) => ({
+        filename: item.filename,
+        content_type: item.contentType || 'application/octet-stream',
+        data_base64: item.dataBase64,
+      })),
+    }
+    const result = await inboxApi.send(payload)
     if (generation !== sendGeneration) return
     sendResult.value = result
     lastSendResult.value = result
@@ -443,11 +539,74 @@ async function openSentDetail(row: SentMessageSummary) {
     const result = await inboxApi.sentGet(row.id)
     if (generation !== sentDetailGeneration) return
     sentDetail.value = result
-    showSentHtml.value = false
+    showSentHtml.value = Boolean(result.body_html)
     showSentDetail.value = true
   } catch {
     // The HTTP interceptor displays the error.
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* 真实收发信诊断                                                       */
+/* ------------------------------------------------------------------ */
+
+function resetDiagnostics() {
+  diagnosticGeneration += 1
+  diagnosing.value = false
+  diagnosticReport.value = null
+  diagnosticError.value = ''
+}
+
+function openDiagnostics() {
+  if (diagnosing.value || !canUseMailTabs.value) return
+  showDiagnostics.value = true
+  diagnosticReport.value = null
+  diagnosticError.value = ''
+  void runDiagnose()
+}
+
+function closeDiagnostics() {
+  showDiagnostics.value = false
+  resetDiagnostics()
+}
+
+watch(showDiagnostics, (visible) => {
+  if (!visible) resetDiagnostics()
+})
+
+async function runDiagnose() {
+  if (diagnosing.value || isAdminScope.value || !canUseMailTabs.value) return
+  const epoch = scopeEpoch
+  const generation = ++diagnosticGeneration
+  diagnosing.value = true
+  diagnosticError.value = ''
+  diagnosticReport.value = null
+  try {
+    const report = await inboxApi.diagnose()
+    if (generation !== diagnosticGeneration || epoch !== scopeEpoch || isAdminScope.value) return
+    diagnosticReport.value = report
+    // 只有真实生成了测试邮件时才把用户带回收件箱并清空筛选，方便立刻看到「[收发信自检]」邮件。
+    if (report.test_message_id !== null && report.test_message_id !== undefined) {
+      activeTab.value = 'inbox'
+      filters.page = 1
+      filters.keyword = ''
+      filters.unreadOnly = false
+    }
+    await loadMessages()
+  } catch (error) {
+    if (generation !== diagnosticGeneration || epoch !== scopeEpoch) return
+    diagnosticError.value = error instanceof Error && error.message ? error.message : '诊断请求失败，请稍后重试'
+  } finally {
+    if (generation === diagnosticGeneration) diagnosing.value = false
+  }
+}
+
+async function openDiagnosticTestMessage() {
+  const testId = diagnosticReport.value?.test_message_id
+  if (testId === null || testId === undefined || isAdminScope.value) return
+  closeDiagnostics()
+  activeTab.value = 'inbox'
+  await openDetail({ id: testId })
 }
 
 async function retrySent(target: Pick<SentMessageSummary, 'id' | 'status'>) {
@@ -692,6 +851,19 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
           <template #icon><n-icon :component="CreateOutline" /></template>
           写邮件
         </n-button>
+        <n-button
+          v-if="canUseMailTabs"
+          class="diagnose-button"
+          secondary
+          :loading="diagnosing"
+          :disabled="diagnosing"
+          :title="diagnosing ? '正在检测收发信…' : '检测收发信：真实探测本机 ESMTP、外发通道与公网 MX，并发送测试邮件到当前收件箱'"
+          aria-label="检测收发信"
+          @click="openDiagnostics"
+        >
+          <template #icon><n-icon :component="PulseOutline" /></template>
+          检测收发信
+        </n-button>
         <n-button secondary :loading="currentRefreshing" @click="refreshCurrent">
           <template #icon><n-icon :component="RefreshOutline" /></template>
           刷新
@@ -898,6 +1070,35 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
           SMTP 信封发件人：<code>{{ detail.sender }}</code>
         </p>
 
+        <div v-if="detail.attachments?.length" class="mail-attachments" aria-label="邮件附件">
+          <div class="mail-attachments-title">
+            <strong>附件</strong>
+            <span>{{ detail.attachments.length }} 个</span>
+          </div>
+          <ul class="mail-attachment-list">
+            <li v-for="attachment in detail.attachments" :key="attachment.id">
+              <button
+                type="button"
+                class="mail-attachment"
+                :class="{ downloading: downloadingAttachment === attachmentKey('inbox', detail.id, attachment.id) }"
+                :disabled="downloadingAttachment !== null"
+                :aria-busy="downloadingAttachment === attachmentKey('inbox', detail.id, attachment.id)"
+                :title="`下载附件 ${attachment.filename}`"
+                :aria-label="`下载附件 ${attachment.filename}（${formatBytes(attachment.size_bytes)}）`"
+                @click="downloadInboxAttachment(attachment)"
+              >
+                <n-icon :component="AttachOutline" aria-hidden="true" />
+                <span class="mail-attachment-name">{{ attachment.filename }}</span>
+                <span class="mail-attachment-size">{{ formatBytes(attachment.size_bytes) }}</span>
+                <span class="mail-attachment-action">
+                  <n-icon :component="DownloadOutline" aria-hidden="true" />
+                  {{ downloadingAttachment === attachmentKey('inbox', detail.id, attachment.id) ? '下载中…' : '下载' }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </div>
+
         <div class="mail-body-head">
           <strong>邮件正文</strong>
           <div v-if="detail.body_html" class="view-switch">
@@ -909,7 +1110,7 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
         <!-- sanitizedHtml is produced by DOMPurify's sanitizeEmailHtml before reaching v-html. -->
         <div v-else class="mail-html-body" v-html="sanitizedHtml"></div>
         <p v-if="showHtml && detail.body_html" class="mail-safety-note">
-          网页内容已在浏览器中移除脚本、表单、内嵌框架与图片；不会自动加载远程图片或跟踪像素。
+          网页内容已在浏览器中移除脚本、表单、内嵌框架、图片与外部样式；仅保留安全排版，不会自动加载远程资源或跟踪像素。
         </p>
       </div>
       <template #footer>
@@ -987,6 +1188,35 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
           已写入发件箱/待投递：服务器未配置外发通道，仅本站用户可收到。
         </p>
 
+        <div v-if="sentDetail.attachments?.length" class="mail-attachments" aria-label="邮件附件">
+          <div class="mail-attachments-title">
+            <strong>附件</strong>
+            <span>{{ sentDetail.attachments.length }} 个</span>
+          </div>
+          <ul class="mail-attachment-list">
+            <li v-for="attachment in sentDetail.attachments" :key="attachment.id">
+              <button
+                type="button"
+                class="mail-attachment"
+                :class="{ downloading: downloadingAttachment === attachmentKey('sent', sentDetail.id, attachment.id) }"
+                :disabled="downloadingAttachment !== null"
+                :aria-busy="downloadingAttachment === attachmentKey('sent', sentDetail.id, attachment.id)"
+                :title="`下载附件 ${attachment.filename}`"
+                :aria-label="`下载附件 ${attachment.filename}（${formatBytes(attachment.size_bytes)}）`"
+                @click="downloadSentAttachment(attachment)"
+              >
+                <n-icon :component="AttachOutline" aria-hidden="true" />
+                <span class="mail-attachment-name">{{ attachment.filename }}</span>
+                <span class="mail-attachment-size">{{ formatBytes(attachment.size_bytes) }}</span>
+                <span class="mail-attachment-action">
+                  <n-icon :component="DownloadOutline" aria-hidden="true" />
+                  {{ downloadingAttachment === attachmentKey('sent', sentDetail.id, attachment.id) ? '下载中…' : '下载' }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </div>
+
         <div class="mail-body-head">
           <strong>邮件正文</strong>
           <div v-if="sentDetail.body_html" class="view-switch">
@@ -998,7 +1228,7 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
         <!-- sentSanitizedHtml is produced by DOMPurify's sanitizeEmailHtml before reaching v-html. -->
         <div v-else class="mail-html-body" v-html="sentSanitizedHtml"></div>
         <p v-if="showSentHtml && sentDetail.body_html" class="mail-safety-note">
-          网页内容已在浏览器中移除脚本、表单、内嵌框架与图片；不会自动加载远程图片或跟踪像素。
+          网页内容已在浏览器中移除脚本、表单、内嵌框架、图片与外部样式；仅保留安全排版，不会自动加载远程资源或跟踪像素。
         </p>
       </div>
       <template #footer>
@@ -1021,119 +1251,146 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
       </template>
     </n-modal>
 
-    <n-modal
+    <MailComposer
+      ref="composerRef"
       v-model:show="showCompose"
+      :mailbox-address="data.mailbox?.address || ''"
+      :sending="sending"
+      :error="composeError"
+      :result="sendResult"
+      @send="submitCompose"
+      @cancel="closeCompose"
+      @close="closeCompose"
+      @continue="continueCompose"
+    />
+
+    <n-modal
+      v-model:show="showDiagnostics"
       preset="card"
       :bordered="false"
-      :style="{ width: 'min(760px, 95vw)' }"
-      title="写邮件"
-      :mask-closable="!sending"
-      :closable="!sending"
-      :close-on-esc="!sending"
+      :style="{ width: 'min(780px, 95vw)' }"
+      title="收发信诊断"
     >
-      <div class="compose-body">
-        <div
-          v-if="sendResult && sendResultInfo"
-          class="compose-result"
-          :class="`tone-${sendResultInfo.tone}`"
-          role="status"
-        >
-          <div class="compose-result-head">
-            <span class="result-dot" aria-hidden="true"></span>
-            <strong>{{ sendResultInfo.title }}</strong>
-          </div>
-          <p class="compose-result-detail">{{ sendResultInfo.detail }}</p>
-          <dl class="compose-result-meta">
-            <div>
-              <dt>主题</dt>
-              <dd>{{ sendResult.subject || '（无主题）' }}</dd>
-            </div>
-            <div>
-              <dt>收件人</dt>
-              <dd>{{ sendResult.to_emails.join(', ') || '—' }}</dd>
-            </div>
-            <div v-if="sendResult.cc_emails.length">
-              <dt>抄送</dt>
-              <dd>{{ sendResult.cc_emails.join(', ') }}</dd>
-            </div>
-            <div v-if="sendResult.bcc_emails.length">
-              <dt>密送</dt>
-              <dd>{{ sendResult.bcc_emails.join(', ') }}</dd>
-            </div>
-            <div v-if="sendResult.error">
-              <dt>错误原因</dt>
-              <dd class="error-text">{{ sendResult.error }}</dd>
-            </div>
-          </dl>
-          <p class="compose-result-note">这封邮件已保存到「已发送」，可在列表中查看详情、重试或删除。</p>
+      <div
+        class="diagnostic-modal"
+        :class="diagnosticReport ? `diag-tone-${diagnosticMeta.tone}` : ''"
+        aria-label="收发信诊断结果"
+      >
+        <div v-if="diagnosing" class="diag-running" role="status" aria-live="polite">
+          <span class="diag-spinner" aria-hidden="true"></span>
+          <strong>正在真实探测 SMTP 并发送测试邮件…</strong>
+          <p>正在检查本机 ESMTP、外发通道、公网 MX 抽样，并发送一封「[收发信自检]」测试邮件到当前收件箱，可能需要数秒，请稍候。</p>
         </div>
 
-        <div v-else class="compose-form">
-          <div class="compose-field">
-            <label for="compose-to">收件人</label>
-            <n-input
-              v-model:value="composeForm.to"
-              :disabled="sending"
-              placeholder="收件人邮箱，多个地址用逗号、分号或空格分隔"
-              :input-props="{ id: 'compose-to', 'aria-label': '收件人' }"
-            />
-            <small>必填，多个地址可用逗号、分号或空格分隔。</small>
+        <div v-else-if="diagnosticError" class="diag-error" role="alert">
+          <div class="diag-error-head">
+            <n-icon :size="22" :component="CloseCircleOutline" aria-hidden="true" />
+            <strong>诊断请求失败</strong>
           </div>
-          <div class="compose-field-grid">
-            <div class="compose-field">
-              <label for="compose-cc">抄送</label>
-              <n-input
-                v-model:value="composeForm.cc"
-                :disabled="sending"
-                placeholder="抄送邮箱（选填），多个地址用逗号、分号或空格分隔"
-                :input-props="{ id: 'compose-cc', 'aria-label': '抄送' }"
-              />
-            </div>
-            <div class="compose-field">
-              <label for="compose-bcc">密送</label>
-              <n-input
-                v-model:value="composeForm.bcc"
-                :disabled="sending"
-                placeholder="密送邮箱（选填），多个地址用逗号、分号或空格分隔"
-                :input-props="{ id: 'compose-bcc', 'aria-label': '密送' }"
-              />
+          <p class="diag-error-message">{{ diagnosticError }}</p>
+          <p class="diag-error-hint">未能取得真实探测结果。请确认后端服务与登录状态正常后，点击下方「重新检测」。</p>
+        </div>
+
+        <template v-else-if="diagnosticReport">
+          <div class="diag-summary" :class="`diag-tone-${diagnosticMeta.tone}`" role="status" aria-live="polite">
+            <span class="diag-summary-icon">
+              <n-icon :size="28" :component="diagnosticMeta.icon" aria-hidden="true" />
+            </span>
+            <div class="diag-summary-copy">
+              <span class="diag-badge">{{ diagnosticMeta.label }}</span>
+              <strong class="diag-summary-text">{{ diagnosticReport.summary || diagnosticMeta.description }}</strong>
+              <p
+                v-if="diagnosticMeta.tone !== 'success' || (diagnosticReport.summary && diagnosticReport.summary !== diagnosticMeta.description)"
+                class="diag-summary-desc"
+              >
+                {{ diagnosticMeta.description }}
+              </p>
             </div>
           </div>
-          <p class="compose-field-tip">抄送、密送同样支持用逗号、分号或空格分隔多个地址；密送地址不会出现在收件人看到的邮件头里。</p>
-          <div class="compose-field">
-            <label for="compose-subject">主题</label>
-            <n-input
-              v-model:value="composeForm.subject"
-              :disabled="sending"
-              :maxlength="200"
-              placeholder="邮件主题"
-              :input-props="{ id: 'compose-subject', 'aria-label': '主题' }"
-            />
-          </div>
-          <div class="compose-field">
-            <label for="compose-body">正文</label>
-            <n-input
-              v-model:value="composeForm.body_text"
-              type="textarea"
-              :disabled="sending"
-              :autosize="{ minRows: 8, maxRows: 16 }"
-              placeholder="写下邮件正文…"
-              :input-props="{ id: 'compose-body', 'aria-label': '正文' }"
-            />
-          </div>
-          <p v-if="composeError" class="compose-error" role="alert">{{ composeError }}</p>
+
+          <dl class="diag-meta">
+            <div>
+              <dt>邮箱</dt>
+              <dd>{{ diagnosticReport.mailbox?.address || data.mailbox?.address || '未分配' }}</dd>
+            </div>
+            <div>
+              <dt>投递模式</dt>
+              <dd>{{ deliveryModeMeta(diagnosticReport.delivery_mode).label }}</dd>
+            </div>
+            <div>
+              <dt>总耗时</dt>
+              <dd>{{ diagnosticReport.duration_ms }} ms</dd>
+            </div>
+            <div>
+              <dt>检测时间</dt>
+              <dd>{{ formatDateTime(diagnosticReport.checked_at) }}</dd>
+            </div>
+          </dl>
+
+          <p v-if="diagnosticReport.test_subject" class="diag-test-note">
+            测试邮件主题：<strong>{{ diagnosticReport.test_subject }}</strong>
+          </p>
+
+          <ul v-if="diagnosticReport.checks?.length" class="diag-checks" aria-label="逐项检测结果">
+            <li
+              v-for="check in diagnosticReport.checks"
+              :key="check.id"
+              class="diag-check"
+              :class="`diag-check-${diagnosticCheckView(check.status).tone}`"
+            >
+              <span class="diag-check-icon" aria-hidden="true">
+                <n-icon :size="19" :component="diagnosticCheckView(check.status).icon" />
+              </span>
+              <div class="diag-check-body">
+                <div class="diag-check-head">
+                  <strong>{{ check.label }}</strong>
+                  <span class="diag-check-tag">{{ diagnosticCheckView(check.status).label }}</span>
+                </div>
+                <p class="diag-check-summary">{{ check.summary }}</p>
+                <p v-if="check.detail" class="diag-check-detail">{{ check.detail }}</p>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="diag-no-checks" role="alert">
+            服务端未返回逐项检测结果，无法确认链路状态，请重新检测。
+          </p>
+
+          <p v-if="!hasTestMessage" class="diag-no-test" role="alert">
+            本次未生成可打开的测试邮件，无法完成真实回环验证{{
+              diagnosticMeta.tone === 'success' ? '，请重新检测确认。' : '；请先处理上方失败或警告项，再重新检测。'
+            }}
+          </p>
+          <p v-else class="diag-test-ready">
+            测试邮件已真实投递到当前收件箱，可点击「打开测试邮件」查看排版与附件能力。
+          </p>
+        </template>
+
+        <div v-else class="diag-idle" role="status">
+          <p>尚未开始检测，请点击「重新检测」。</p>
         </div>
       </div>
       <template #footer>
-        <div class="modal-actions">
-          <template v-if="sendResult">
-            <n-button secondary :disabled="sending" @click="continueCompose">再写一封</n-button>
-            <n-button type="primary" :disabled="sending" @click="closeCompose">关闭</n-button>
-          </template>
-          <template v-else>
-            <n-button :disabled="sending" @click="closeCompose">取消</n-button>
-            <n-button type="primary" :loading="sending" @click="submitCompose">{{ sending ? '发送中…' : '发送' }}</n-button>
-          </template>
+        <div class="modal-actions diag-actions">
+          <n-button secondary class="diag-close-button" title="关闭诊断窗口" @click="closeDiagnostics">关闭</n-button>
+          <n-button
+            secondary
+            class="diag-rerun-button"
+            :loading="diagnosing"
+            :disabled="diagnosing"
+            title="重新检测收发信"
+            @click="runDiagnose"
+          >
+            重新检测
+          </n-button>
+          <n-button
+            v-if="hasTestMessage"
+            type="primary"
+            class="diag-open-test-button"
+            title="打开测试邮件"
+            @click="openDiagnosticTestMessage"
+          >
+            打开测试邮件
+          </n-button>
         </div>
       </template>
     </n-modal>
@@ -1599,17 +1856,154 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
 }
 
 .mail-html-body {
+  --mail-ink: #2b2438;
+  --mail-soft: #554d66;
+  --mail-lavender: #5a4694;
+  --mail-line: #e2daea;
   min-height: 160px;
   max-height: 52vh;
-  padding: 16px 18px;
+  padding: 18px 20px;
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 13px;
-  color: var(--text);
+  color: var(--mail-ink);
   background: #fffdf8;
   font-size: 14px;
   line-height: 1.8;
   overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.mail-html-body :deep(p) {
+  margin: 0 0 0.85em;
+}
+
+.mail-html-body :deep(p:last-child) {
+  margin-bottom: 0;
+}
+
+.mail-html-body :deep(h1),
+.mail-html-body :deep(h2),
+.mail-html-body :deep(h3) {
+  margin: 0.85em 0 0.45em;
+  color: var(--mail-ink);
+  font-family: var(--font-serif);
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.mail-html-body :deep(h1) {
+  font-size: 1.72em;
+}
+
+.mail-html-body :deep(h2) {
+  font-size: 1.42em;
+}
+
+.mail-html-body :deep(h3) {
+  font-size: 1.18em;
+}
+
+.mail-html-body :deep(h1:first-child),
+.mail-html-body :deep(h2:first-child),
+.mail-html-body :deep(h3:first-child) {
+  margin-top: 0;
+}
+
+.mail-html-body :deep(ul),
+.mail-html-body :deep(ol) {
+  margin: 0.55em 0 0.9em;
+  padding-left: 1.65em;
+}
+
+.mail-html-body :deep(ul) {
+  list-style: disc outside;
+}
+
+.mail-html-body :deep(ol) {
+  list-style: decimal outside;
+}
+
+.mail-html-body :deep(li) {
+  margin: 0.22em 0;
+}
+
+.mail-html-body :deep(blockquote) {
+  margin: 0.9em 0;
+  padding: 0.55em 0.95em;
+  border-left: 3px solid #8a74c4;
+  border-radius: 0 8px 8px 0;
+  color: var(--mail-soft);
+  background: #f5f1fa;
+}
+
+.mail-html-body :deep(pre) {
+  margin: 0.85em 0;
+  padding: 11px 13px;
+  overflow-x: auto;
+  border: 1px solid #e8e1ef;
+  border-radius: 10px;
+  color: #30283f;
+  background: #f5f2f8;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mail-html-body :deep(code) {
+  padding: 1px 5px;
+  border-radius: 5px;
+  color: #4f3c82;
+  background: #f3eff8;
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.mail-html-body :deep(pre code) {
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  font-size: inherit;
+}
+
+.mail-html-body :deep(a) {
+  color: var(--mail-lavender);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.mail-html-body :deep(hr) {
+  margin: 1.05em 0;
+  border: 0;
+  border-top: 1px solid #d5cbe2;
+}
+
+.mail-html-body :deep(font),
+.mail-html-body :deep(span) {
+  /* 让 execCommand / 邮件客户端写入的 font、span 内联样式（颜色、字号、高亮、字体）原样生效。 */
+  line-height: inherit;
+}
+
+.mail-html-body :deep(b),
+.mail-html-body :deep(strong) {
+  font-weight: 800;
+}
+
+.mail-html-body :deep(i),
+.mail-html-body :deep(em) {
+  font-style: italic;
+}
+
+.mail-html-body :deep(u) {
+  text-decoration: underline;
+}
+
+.mail-html-body :deep(s),
+.mail-html-body :deep(strike),
+.mail-html-body :deep(del) {
+  text-decoration: line-through;
 }
 
 .mail-html-body :deep(table) {
@@ -1617,9 +2011,113 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
   border-collapse: collapse;
 }
 
-.mail-html-body :deep(a) {
+.mail-html-body :deep(td),
+.mail-html-body :deep(th) {
+  padding: 4px 8px;
+  border: 1px solid var(--mail-line);
+  vertical-align: top;
+}
+
+.mail-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent-soft) 42%, var(--surface));
+}
+
+.mail-attachments-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.mail-attachments-title strong {
+  font-size: 13px;
+}
+
+.mail-attachments-title span {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.mail-attachment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mail-attachment {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--surface);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.mail-attachment:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgba(var(--accent-rgb), 0.12);
+}
+
+.mail-attachment:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.mail-attachment:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.mail-attachment > .n-icon {
+  flex-shrink: 0;
   color: var(--accent-strong);
-  text-decoration: underline;
+  font-size: 17px;
+}
+
+.mail-attachment-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mail-attachment-size {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.mail-attachment-action {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-strong);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 .mail-safety-note {
@@ -1784,6 +2282,422 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
   line-height: 1.65;
 }
 
+.diagnostic-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 120px;
+}
+
+.diag-running {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 34px 22px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--line-strong));
+  border-radius: 14px;
+  text-align: center;
+  background:
+    radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--accent-soft) 75%, transparent), transparent 20rem),
+    var(--surface);
+}
+
+.diag-spinner {
+  width: 36px;
+  height: 36px;
+  border: 3px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  border-top-color: var(--accent-strong);
+  border-radius: 50%;
+  animation: diag-spin 0.85s linear infinite;
+}
+
+@keyframes diag-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.diag-running strong {
+  color: var(--text);
+  font-family: var(--font-serif);
+  font-size: 18px;
+  line-height: 1.45;
+}
+
+.diag-running p {
+  max-width: 520px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+
+.diag-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--line));
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+}
+
+.diag-error-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--danger);
+  font-size: 15px;
+}
+
+.diag-error-message {
+  margin: 0;
+  color: var(--danger);
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.diag-error-hint {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.diag-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  padding: 15px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-soft);
+}
+
+.diag-summary-icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
+  color: var(--muted);
+  background: var(--surface-strong);
+}
+
+.diag-summary-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.diag-badge {
+  align-self: flex-start;
+  padding: 1px 9px;
+  border-radius: 99px;
+  color: var(--muted);
+  background: var(--surface-strong);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.diag-summary-text {
+  color: var(--text);
+  font-family: var(--font-serif);
+  font-size: 18px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.diag-summary-desc {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.diag-summary.diag-tone-success {
+  border-color: color-mix(in srgb, var(--success) 40%, var(--line));
+  background: color-mix(in srgb, var(--success) 8%, var(--surface));
+}
+
+.diag-tone-success .diag-summary-icon {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+}
+
+.diag-tone-success .diag-badge {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+}
+
+.diag-summary.diag-tone-warning {
+  border-color: color-mix(in srgb, #c2831c 48%, var(--line));
+  background: color-mix(in srgb, #e9ad45 12%, var(--surface));
+}
+
+.diag-tone-warning .diag-summary-icon {
+  color: #9a6210;
+  background: color-mix(in srgb, #e9ad45 22%, transparent);
+}
+
+.diag-tone-warning .diag-badge {
+  color: #80500a;
+  background: color-mix(in srgb, #e9ad45 26%, transparent);
+}
+
+.diag-summary.diag-tone-error {
+  border-color: color-mix(in srgb, var(--danger) 44%, var(--line));
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+}
+
+.diag-tone-error .diag-summary-icon {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.diag-tone-error .diag-badge {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.diag-meta {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+
+.diag-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.diag-meta dt {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.diag-meta dd {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.diag-test-note {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  color: var(--text-soft);
+  background: var(--surface-soft);
+  font-size: 12.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.diag-test-note strong {
+  color: var(--text);
+}
+
+.diag-test-ready {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--success) 32%, var(--line));
+  border-radius: 11px;
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 8%, var(--surface));
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.7;
+}
+
+.diag-no-test,
+.diag-no-checks {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, #c2831c 42%, var(--line));
+  border-radius: 11px;
+  color: #85540c;
+  background: color-mix(in srgb, #e9ad45 12%, var(--surface));
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.diag-no-checks {
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--line));
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+}
+
+.diag-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.diag-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-left-width: 4px;
+  border-radius: 11px;
+  background: var(--surface);
+}
+
+.diag-check-success {
+  border-left-color: var(--success);
+}
+
+.diag-check-warning {
+  border-left-color: #d08c22;
+  background: color-mix(in srgb, #e9ad45 7%, var(--surface));
+}
+
+.diag-check-error {
+  border-left-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 6%, var(--surface));
+}
+
+.diag-check-neutral {
+  border-left-color: var(--line-strong);
+  background: var(--surface-soft);
+}
+
+.diag-check-icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: var(--muted);
+  background: var(--surface-strong);
+}
+
+.diag-check-success .diag-check-icon {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+}
+
+.diag-check-warning .diag-check-icon {
+  color: #9a6210;
+  background: color-mix(in srgb, #e9ad45 20%, transparent);
+}
+
+.diag-check-error .diag-check-icon {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.diag-check-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.diag-check-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.diag-check-head strong {
+  color: var(--text);
+  font-size: 13.5px;
+}
+
+.diag-check-tag {
+  padding: 1px 8px;
+  border-radius: 99px;
+  color: var(--muted);
+  background: var(--surface-strong);
+  font-size: 10.5px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.diag-check-success .diag-check-tag {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+}
+
+.diag-check-warning .diag-check-tag {
+  color: #80500a;
+  background: color-mix(in srgb, #e9ad45 24%, transparent);
+}
+
+.diag-check-error .diag-check-tag {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.diag-check-summary {
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 650;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.diag-check-detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.diag-check-warning .diag-check-detail,
+.diag-check-error .diag-check-detail {
+  color: var(--text-soft);
+  font-weight: 550;
+}
+
+.diag-idle {
+  padding: 24px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.diag-idle p {
+  margin: 0;
+}
+
+.diag-actions {
+  flex-wrap: wrap;
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;
@@ -1818,6 +2732,18 @@ const sentColumns: DataTableColumns<SentMessageSummary> = [
 
   .mail-meta-grid {
     grid-template-columns: 1fr;
+  }
+
+  .diag-meta {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mail-attachment {
+    flex-wrap: wrap;
+  }
+
+  .mail-attachment-action {
+    margin-left: auto;
   }
 
   .compose-field-grid {

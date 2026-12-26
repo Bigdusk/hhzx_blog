@@ -32,6 +32,19 @@ const inbound = {
   tls_mode: 'mandatory',
   tls_cert_configured: false,
   tls_key_configured: false,
+  public_ip: '191.124.153.54',
+  dns_guide: [
+    { record_type: 'MX', host: '@', value: 'mail.hhzx.top', note: '优先级 10' },
+    { record_type: 'A', host: 'mail', value: '191.124.153.54', note: '将收信主机名解析到本服务公网 IP' },
+    { record_type: 'TXT', host: '@', value: 'v=spf1 ip4:191.124.153.54 ~all', note: 'SPF：声明本站公网 IP 可代表该域发信' },
+    {
+      record_type: 'TXT',
+      host: '_dmarc',
+      value: 'v=DMARC1; p=none; rua=mailto:admin@hhzx.top',
+      note: 'DMARC 策略与汇总报告邮箱',
+    },
+    { record_type: 'PTR', host: '191.124.153.54', value: 'mail.hhzx.top', note: '反向解析应与 MX 主机名一致' },
+  ],
 }
 
 function mountGateway() {
@@ -123,6 +136,8 @@ describe('AdminMailGateway pure Rust ESMTP settings', () => {
     expect(guideText).toContain('TCP 25 → 内置 ESMTP 收信服务')
     expect(guideText).toContain('Lettre')
     expect(guideText).toContain('动态查询邮箱目录')
+    expect(guideText).toContain('当前版本未实现 DKIM 签名，暂不添加 DKIM 公钥记录；改用 SMTP 中继时 SPF 按中继商要求调整')
+    expect(guideText).toContain('191.124.153.54')
 
     const notice = wrapper.find('.tls-notice')
     expect(notice.exists()).toBe(true)
@@ -167,5 +182,96 @@ describe('AdminMailGateway pure Rust ESMTP settings', () => {
 
     expect(mocks.updateInboundConfig).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('renders the service-provided dns_guide as a three-column table with notes', async () => {
+    mocks.inboundConfig.mockReset()
+    mocks.inboundConfig.mockResolvedValue(inbound)
+    const wrapper = mountGateway()
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+
+    expect(state.dnsGuide).toEqual(inbound.dns_guide)
+    expect(wrapper.findAll('.dns-table thead th').map((th) => th.text())).toEqual(['记录类型', '主机记录', '记录值'])
+    const rows = wrapper.findAll('.dns-row')
+    expect(rows).toHaveLength(5)
+    expect(rows.map((row) => row.find('.dns-type').text())).toEqual(['MX', 'A', 'TXT', 'TXT', 'PTR'])
+    expect(rows.map((row) => row.find('.dns-host').text())).toEqual(['@', 'mail', '@', '_dmarc', '191.124.153.54'])
+    expect(rows.map((row) => row.find('.dns-value').text())).toEqual([
+      'mail.hhzx.top',
+      '191.124.153.54',
+      'v=spf1 ip4:191.124.153.54 ~all',
+      'v=DMARC1; p=none; rua=mailto:admin@hhzx.top',
+      'mail.hhzx.top',
+    ])
+    expect(rows.map((row) => row.find('.dns-note').text())).toEqual(inbound.dns_guide.map((record) => record.note))
+    expect(rows.every((row) => row.findAll('.copy-button').length === 1)).toBe(true)
+    expect(wrapper.find('.guide-panel').text()).toContain('DKIM 公钥记录')
+    wrapper.unmount()
+  })
+
+  it('treats server dns_guide as the single data source and refreshes it after saving', async () => {
+    mocks.inboundConfig.mockReset()
+    mocks.inboundConfig.mockResolvedValue({ ...inbound, dns_guide: [] })
+    const updated = {
+      ...inbound,
+      hostname: 'mx2.example.test',
+      public_ip: '203.0.113.9',
+      dns_guide: [
+        { record_type: 'MX', host: '@', value: 'mx2.example.test', note: '服务端返回的新 MX' },
+        { record_type: 'A', host: 'mx2', value: '203.0.113.9', note: '服务端返回的新 A 记录' },
+      ],
+    }
+    mocks.updateInboundConfig.mockResolvedValueOnce(updated)
+    const wrapper = mountGateway()
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+
+    // No client-side fallback rows are invented when the server returns an empty guide.
+    expect(wrapper.findAll('.dns-row')).toHaveLength(0)
+    expect(wrapper.find('.dns-empty').text()).toContain('服务端暂未生成 DNS 记录')
+
+    state.form.hostname = 'mx2.example.test'
+    await state.saveSettings()
+    await flushPromises()
+    expect(mocks.updateInboundConfig).toHaveBeenCalledWith(expect.objectContaining({ hostname: 'mx2.example.test' }))
+    const rows = wrapper.findAll('.dns-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].find('.dns-value').text()).toBe('mx2.example.test')
+    expect(rows[1].find('.dns-value').text()).toBe('203.0.113.9')
+    expect(wrapper.find('.guide-domain').text()).toContain('example.test')
+    wrapper.unmount()
+  })
+
+  it('copies a record value and silently ignores clipboard failures', async () => {
+    mocks.inboundConfig.mockReset()
+    mocks.inboundConfig.mockResolvedValue(inbound)
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    try {
+      const wrapper = mountGateway()
+      await flushPromises()
+      const buttons = wrapper.findAll('.copy-button')
+      await buttons[2].trigger('click')
+      await flushPromises()
+      expect(writeText).toHaveBeenCalledTimes(1)
+      expect(writeText).toHaveBeenCalledWith('v=spf1 ip4:191.124.153.54 ~all')
+      expect(wrapper.findAll('.copy-button')[2].text()).toContain('已复制')
+      wrapper.unmount()
+
+      writeText.mockRejectedValueOnce(new Error('clipboard denied'))
+      const second = mountGateway()
+      await flushPromises()
+      await second.findAll('.copy-button')[0].trigger('click')
+      await flushPromises()
+      expect(second.findAll('.copy-button')[0].text()).toContain('复制')
+      expect(second.findAll('.copy-button')[0].text()).not.toContain('已复制')
+      expect(mocks.message.error).not.toHaveBeenCalled()
+      second.unmount()
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original)
+      else delete (navigator as unknown as Record<string, unknown>).clipboard
+    }
   })
 })

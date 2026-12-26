@@ -80,8 +80,107 @@ impl InboundSettings {
             tls_mode: self.tls_mode.clone(),
             tls_cert_configured: self.tls_cert_pem.is_some(),
             tls_key_configured: self.tls_key_pem.is_some(),
+            public_ip: None,
+            dns_guide: Vec::new(),
         }
     }
+}
+
+/// One concrete DNS/PTR row rendered in the admin onboarding checklist.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DnsRecordGuide {
+    pub record_type: String,
+    /// Host record relative to the mailbox domain (`@`, `mail`, `_dmarc`) or the IP for PTR.
+    pub host: String,
+    /// Record value exactly as it should be pasted into the DNS/PTR console.
+    pub value: String,
+    pub note: String,
+}
+
+fn dns_host_for(hostname: &str, domain: &str) -> String {
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    if hostname == domain {
+        "@".to_string()
+    } else if let Some(prefix) = hostname.strip_suffix(&format!(".{domain}")) {
+        if prefix.is_empty() {
+            "@".to_string()
+        } else {
+            prefix.to_string()
+        }
+    } else {
+        hostname
+    }
+}
+
+/// Build paste-ready DNS guidance from the effective mailbox domain, MX hostname and public IP.
+/// DKIM is intentionally not listed because this version does not sign outbound mail with DKIM.
+pub fn build_dns_guide(
+    domain: &str,
+    hostname: &str,
+    public_ip: Option<&str>,
+) -> Vec<DnsRecordGuide> {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
+    let host_record = dns_host_for(&hostname, &domain);
+    let (address_type, spf_mechanism, ip_display) = match public_ip {
+        Some(ip) if ip.contains(':') => ("AAAA", format!("ip6:{ip}"), ip.to_string()),
+        Some(ip) => ("A", format!("ip4:{ip}"), ip.to_string()),
+        None => (
+            "A",
+            "ip4:<服务器公网IP>".to_string(),
+            "<服务器公网IP>".to_string(),
+        ),
+    };
+    let address_note = if public_ip.is_some() {
+        "把 MX 主机名解析到本邮局服务器。"
+    } else {
+        "尚未设置 MAIL_PUBLIC_IP；后端环境变量写入服务器公网 IP 后这里会自动显示具体值。"
+    };
+    vec![
+        DnsRecordGuide {
+            record_type: "MX".to_string(),
+            host: "@".to_string(),
+            value: hostname.clone(),
+            note: format!("优先级 10；把 @.{domain} 的外部邮件交给本邮局主机。"),
+        },
+        DnsRecordGuide {
+            record_type: address_type.to_string(),
+            host: host_record,
+            value: ip_display.clone(),
+            note: address_note.to_string(),
+        },
+        DnsRecordGuide {
+            record_type: "TXT".to_string(),
+            host: "@".to_string(),
+            value: format!("v=spf1 {spf_mechanism} ~all"),
+            note: "SPF：授权本服务器发信；若改用 SMTP 中继，请按中继商要求改为 include:中继域名。"
+                .to_string(),
+        },
+        DnsRecordGuide {
+            record_type: "TXT".to_string(),
+            host: "_dmarc".to_string(),
+            value: format!("v=DMARC1; p=none; rua=mailto:admin@{domain}"),
+            note: "DMARC：先以 p=none 观察报告，确认全部合法发信源后再收紧策略。".to_string(),
+        },
+        DnsRecordGuide {
+            record_type: "PTR".to_string(),
+            host: ip_display,
+            value: hostname,
+            note: "反向解析：通常不能直接在域名 DNS 面板添加，请在 IP 服务商控制台申请将 IP 解析到 MX 主机名。"
+                .to_string(),
+        },
+    ]
+}
+
+pub fn attach_dns_guide(
+    mut view: InboundSettingsView,
+    domain: &str,
+    public_ip: Option<&str>,
+) -> InboundSettingsView {
+    view.public_ip = public_ip.map(ToOwned::to_owned);
+    view.dns_guide = build_dns_guide(domain, &view.hostname, public_ip);
+    view
 }
 
 /// Admin-facing representation. Certificate and private key bodies are write-only.
@@ -95,6 +194,10 @@ pub struct InboundSettingsView {
     pub tls_mode: String,
     pub tls_cert_configured: bool,
     pub tls_key_configured: bool,
+    #[serde(default)]
+    pub public_ip: Option<String>,
+    #[serde(default)]
+    pub dns_guide: Vec<DnsRecordGuide>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -463,7 +566,8 @@ pub async fn write_runtime_file(
 #[cfg(test)]
 mod tests {
     use super::{
-        InboundSettings, InboundSettingsUpdate, TLS_MODE_MANDATORY, validate_pem, validate_update,
+        InboundSettings, InboundSettingsUpdate, TLS_MODE_MANDATORY, build_dns_guide, validate_pem,
+        validate_update,
     };
 
     fn sample_settings() -> InboundSettings {
@@ -538,5 +642,36 @@ mod tests {
             Some("-----BEGIN PRIVATE KEY-----\nnew\n-----END PRIVATE KEY-----".to_string());
         update.clear_tls = true;
         assert!(validate_update(existing, update).is_err());
+    }
+
+    #[test]
+    fn dns_guide_contains_paste_ready_type_host_and_value() {
+        let records = build_dns_guide("hhzx.top", "mail.hhzx.top", Some("191.124.153.54"));
+        let find = |record_type: &str, host: &str| {
+            records
+                .iter()
+                .find(|item| item.record_type == record_type && item.host == host)
+                .unwrap_or_else(|| panic!("missing {record_type} {host}"))
+        };
+        assert_eq!(find("MX", "@").value, "mail.hhzx.top");
+        assert!(find("MX", "@").note.contains("优先级 10"));
+        assert_eq!(find("A", "mail").value, "191.124.153.54");
+        assert_eq!(find("TXT", "@").value, "v=spf1 ip4:191.124.153.54 ~all");
+        assert_eq!(
+            find("TXT", "_dmarc").value,
+            "v=DMARC1; p=none; rua=mailto:admin@hhzx.top"
+        );
+        assert_eq!(find("PTR", "191.124.153.54").value, "mail.hhzx.top");
+        assert!(!records.iter().any(|item| item.record_type == "DKIM"));
+
+        let ipv6 = build_dns_guide("example.com", "mx.example.com", Some("2001:db8::10"));
+        assert!(ipv6.iter().any(|item| item.record_type == "AAAA"
+            && item.host == "mx"
+            && item.value == "2001:db8::10"));
+        assert!(
+            ipv6.iter()
+                .any(|item| item.record_type == "TXT"
+                    && item.value == "v=spf1 ip6:2001:db8::10 ~all")
+        );
     }
 }

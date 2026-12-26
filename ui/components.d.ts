@@ -16,6 +16,7 @@ declare module 'vue' {
     ArticleCard: typeof import('./src/components/ArticleCard.vue')['default']
     CommentSection: typeof import('./src/components/CommentSection.vue')['default']
     FooterHtml: typeof import('./src/components/FooterHtml.vue')['default']
+    MailComposer: typeof import('./src/components/MailComposer.vue')['default']
     NBadge: typeof import('naive-ui')['NBadge']
     NButton: typeof import('naive-ui')['NButton']
     NCheckbox: typeof import('naive-ui')['NCheckbox']

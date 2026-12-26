@@ -1,6 +1,9 @@
 use axum::{
     Extension, Json,
+    body::Body,
     extract::{Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::Response,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, IntoActiveModel, PaginatorTrait,
@@ -10,12 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
-    entity::{mail_messages, mail_sent_messages, mailboxes},
+    entity::{mail_attachments, mail_messages, mail_sent_messages, mailboxes},
     error::{AppError, AppResult},
     response::{ApiResponse, normalize_page, success},
     services::{
+        mail_attachments::{self as attachment_service, AttachmentUpload, MailAttachmentView},
+        mail_diagnostics::{self, DiagnosticReport},
         mailboxes::UserMailboxView,
-        outbound_mail::{self, validate_body, validate_recipients, validate_subject},
+        outbound_mail::{self, prepare_body, validate_recipients, validate_subject},
     },
     state::AppState,
     utils::{format_datetime, now},
@@ -43,6 +48,7 @@ pub struct InboxMessageDetail {
     pub to_email: String,
     pub body_text: String,
     pub body_html: Option<String>,
+    pub attachments: Vec<MailAttachmentView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +90,7 @@ pub struct SentMessageDetail {
     pub message_id: Option<String>,
     pub body_text: String,
     pub body_html: Option<String>,
+    pub attachments: Vec<MailAttachmentView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,7 +112,12 @@ pub struct SendMailPayload {
     #[serde(default)]
     pub bcc: Vec<String>,
     pub subject: String,
+    #[serde(default)]
     pub body_text: String,
+    #[serde(default)]
+    pub body_html: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentUpload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +161,7 @@ impl From<&mail_messages::Model> for InboxMessageDetail {
             to_email: model.to_email.clone(),
             body_text: model.body_text.clone(),
             body_html: model.body_html.clone(),
+            attachments: Vec::new(),
         }
     }
 }
@@ -190,8 +203,37 @@ impl From<&mail_sent_messages::Model> for SentMessageDetail {
             message_id: model.message_id.clone(),
             body_text: model.body_text.clone(),
             body_html: model.body_html.clone(),
+            attachments: Vec::new(),
         }
     }
+}
+
+async fn inbox_detail(
+    state: &AppState,
+    model: &mail_messages::Model,
+) -> AppResult<InboxMessageDetail> {
+    let attachments = attachment_service::list_for_inbox(&state.db, model.id)
+        .await?
+        .iter()
+        .map(attachment_service::view)
+        .collect();
+    let mut detail = InboxMessageDetail::from(model);
+    detail.attachments = attachments;
+    Ok(detail)
+}
+
+async fn sent_detail(
+    state: &AppState,
+    model: &mail_sent_messages::Model,
+) -> AppResult<SentMessageDetail> {
+    let attachments = attachment_service::list_for_sent(&state.db, model.id)
+        .await?
+        .iter()
+        .map(attachment_service::view)
+        .collect();
+    let mut detail = SentMessageDetail::from(model);
+    detail.attachments = attachments;
+    Ok(detail)
 }
 
 async fn mailbox_for_user(state: &AppState, user_id: i64) -> AppResult<Option<mailboxes::Model>> {
@@ -303,7 +345,7 @@ pub async fn get_mine(
         .await?
         .ok_or_else(|| AppError::NotFound("邮件不存在".to_string()))?;
     let model = mark_read(&state, model).await?;
-    Ok(success(InboxMessageDetail::from(&model)))
+    Ok(success(inbox_detail(&state, &model).await?))
 }
 
 pub async fn delete_mine(
@@ -343,7 +385,12 @@ pub async fn send_mail(
     }
     let (to, cc, bcc) = validate_recipients(&payload.to, &payload.cc, &payload.bcc)?;
     let subject = validate_subject(&payload.subject)?;
-    let body_text = validate_body(&payload.body_text)?;
+    let attachments = attachment_service::validate_uploads(&payload.attachments)?;
+    let body = prepare_body(
+        &payload.body_text,
+        payload.body_html.as_deref(),
+        !attachments.is_empty(),
+    )?;
     let from_name = mailbox
         .display_name
         .as_deref()
@@ -366,11 +413,13 @@ pub async fn send_mail(
             cc,
             bcc,
             subject,
-            body_text,
+            body_text: body.text,
+            body_html: (!body.html.is_empty()).then_some(body.html),
+            attachments,
         },
     )
     .await?;
-    Ok(success(SentMessageDetail::from(&row)))
+    Ok(success(sent_detail(&state, &row).await?))
 }
 
 pub async fn list_sent(
@@ -451,7 +500,7 @@ pub async fn get_sent(
         .one(&state.db)
         .await?
         .ok_or_else(|| AppError::NotFound("发件记录不存在".to_string()))?;
-    Ok(success(SentMessageDetail::from(&row)))
+    Ok(success(sent_detail(&state, &row).await?))
 }
 
 pub async fn delete_sent(
@@ -470,6 +519,7 @@ pub async fn delete_sent(
     if result.rows_affected == 0 {
         return Err(AppError::NotFound("发件记录不存在".to_string()));
     }
+    attachment_service::remove_rows_for_sent(&state, id).await?;
     Ok(success(true))
 }
 
@@ -488,7 +538,144 @@ pub async fn retry_sent(
         .await?
         .ok_or_else(|| AppError::NotFound("发件记录不存在".to_string()))?;
     let updated = outbound_mail::retry_sent_now(&state, owned.id).await?;
-    Ok(success(SentMessageDetail::from(&updated)))
+    Ok(success(sent_detail(&state, &updated).await?))
+}
+
+/// Run the real receive/send diagnostic for the signed-in user's own mailbox.
+pub async fn diagnose(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+) -> AppResult<Json<ApiResponse<DiagnosticReport>>> {
+    let mailbox = mailbox_for_user(&state, auth.user.id)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("当前账号尚未分配邮箱地址，无法检测".to_string()))?;
+    let report = mail_diagnostics::run(&state, &mailbox).await?;
+    Ok(success(report))
+}
+
+fn rfc5987_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn attachment_disposition(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | ' ') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback,
+        rfc5987_encode(filename)
+    )
+}
+
+async fn serve_attachment(
+    state: &AppState,
+    attachment: &mail_attachments::Model,
+) -> AppResult<Response> {
+    let bytes = attachment_service::read_blob(state, &attachment.storage_key).await?;
+    let content_type = HeaderValue::from_str(&attachment.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let disposition = HeaderValue::from_str(&attachment_disposition(&attachment.filename))
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("附件下载文件名编码失败")))?;
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(header::CONTENT_DISPOSITION, disposition);
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
+}
+
+/// Download an attachment from one of the signed-in user's own inbox messages.
+pub async fn download_mine_attachment(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Path((message_id, attachment_id)): Path<(i64, i64)>,
+) -> AppResult<Response> {
+    let mailbox = mailbox_for_user(&state, auth.user.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("当前账号尚未分配邮箱地址".to_string()))?;
+    let message = mail_messages::Entity::find()
+        .filter(mail_messages::Column::Id.eq(message_id))
+        .filter(mail_messages::Column::MailboxId.eq(mailbox.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("邮件不存在".to_string()))?;
+    let attachment = mail_attachments::Entity::find()
+        .filter(mail_attachments::Column::Id.eq(attachment_id))
+        .filter(mail_attachments::Column::InboxMessageId.eq(message.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("附件不存在".to_string()))?;
+    serve_attachment(&state, &attachment).await
+}
+
+/// Download an attachment from one of the signed-in user's own Sent records.
+pub async fn download_sent_attachment(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Path((sent_id, attachment_id)): Path<(i64, i64)>,
+) -> AppResult<Response> {
+    let mailbox = mailbox_for_user(&state, auth.user.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("当前账号尚未分配邮箱地址".to_string()))?;
+    let sent = mail_sent_messages::Entity::find()
+        .filter(mail_sent_messages::Column::Id.eq(sent_id))
+        .filter(mail_sent_messages::Column::MailboxId.eq(mailbox.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("发件记录不存在".to_string()))?;
+    let attachment = mail_attachments::Entity::find()
+        .filter(mail_attachments::Column::Id.eq(attachment_id))
+        .filter(mail_attachments::Column::SentMessageId.eq(sent.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("附件不存在".to_string()))?;
+    serve_attachment(&state, &attachment).await
+}
+
+/// Admin-scoped attachment download, protected by the same `mailbox:manage` layer as inbox reads.
+pub async fn download_admin_attachment(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthUser>,
+    Path((mailbox_id, message_id, attachment_id)): Path<(i64, i64, i64)>,
+) -> AppResult<Response> {
+    let mailbox = mailbox_by_id(&state, mailbox_id).await?;
+    let message = mail_messages::Entity::find()
+        .filter(mail_messages::Column::Id.eq(message_id))
+        .filter(mail_messages::Column::MailboxId.eq(mailbox.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("邮件不存在".to_string()))?;
+    let attachment = mail_attachments::Entity::find()
+        .filter(mail_attachments::Column::Id.eq(attachment_id))
+        .filter(mail_attachments::Column::InboxMessageId.eq(message.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("附件不存在".to_string()))?;
+    serve_attachment(&state, &attachment).await
 }
 
 pub async fn list_admin(
@@ -515,7 +702,7 @@ pub async fn get_admin(
         .await?
         .ok_or_else(|| AppError::NotFound("邮件不存在".to_string()))?;
     let model = mark_read(&state, model).await?;
-    Ok(success(InboxMessageDetail::from(&model)))
+    Ok(success(inbox_detail(&state, &model).await?))
 }
 
 pub async fn delete_admin(
@@ -568,5 +755,6 @@ async fn delete_message(state: &AppState, mailbox_id: i64, message_id: i64) -> A
     if result.rows_affected == 0 {
         return Err(AppError::NotFound("邮件不存在".to_string()));
     }
+    attachment_service::remove_rows_for_inbox(state, message_id).await?;
     Ok(())
 }

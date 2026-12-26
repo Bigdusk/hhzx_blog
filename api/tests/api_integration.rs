@@ -148,6 +148,7 @@ async fn setup_with_config(
         mail_direct_mx_override: None,
         mail_hostname: "mail.test".to_string(),
         mail_default_from: "Hhzx Blog <no-reply@hhzx.local>".to_string(),
+        mail_public_ip: None,
         mta_runtime_file: None,
         setup_token: None,
     };
@@ -8179,7 +8180,13 @@ async fn webmail_direct_mx_delivery_uses_lettre_and_retry_records_failures() {
         Some(json!({
             "to": ["external@example.test"],
             "subject": "Direct MX delivery through Lettre",
-            "body_text": "Hello via direct MX transport."
+            "body_text": "Hello via direct MX transport.",
+            "body_html": "<p style=\"color: #234567\"><b>Hello</b> via Lettre rich HTML.</p><script>steal()</script>",
+            "attachments": [{
+                "filename": "data.bin",
+                "content_type": "application/octet-stream",
+                "data_base64": "AAECAwQ="
+            }]
         })),
     )
     .await;
@@ -8199,6 +8206,16 @@ async fn webmail_direct_mx_delivery_uses_lettre_and_retry_records_failures() {
     );
     assert!(data.contains("Subject: Direct MX delivery through Lettre"));
     assert!(data.contains("Hello via direct MX transport."));
+    let lowered = data.to_ascii_lowercase();
+    assert!(lowered.contains("content-type: multipart/mixed"));
+    assert!(lowered.contains("content-type: multipart/alternative"));
+    assert!(lowered.contains("content-type: text/html"));
+    assert!(lowered.contains("content-disposition: attachment"));
+    assert!(lowered.contains("filename=\"data.bin\""));
+    assert!(lowered.contains("content-type: application/octet-stream"));
+    assert!(lowered.contains("content-transfer-encoding: base64"));
+    assert!(data.contains("AAECAwQ="));
+    assert!(!data.contains("steal()"));
 
     // The mock MX has stopped listening. A second external send must fail transiently, be kept in
     // the Sent folder with failure details, and a manual retry must increment attempts.
@@ -8233,4 +8250,568 @@ async fn webmail_direct_mx_delivery_uses_lettre_and_retry_records_failures() {
     assert_eq!(status, StatusCode::OK, "retry failed: {retried}");
     assert_eq!(retried["data"]["status"], "failed");
     assert!(retried["data"]["attempts"].as_i64().unwrap() >= 2);
+}
+
+fn count_files_recursively(path: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                count_files_recursively(&path)
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn webmail_rich_html_and_attachments_are_delivered_downloadable_and_cleaned_up() {
+    let app = setup().await;
+    let admin = login(&app, "hhzx", "Admin@123456").await;
+    let user = login(&app, "user1", "User@123456").await;
+
+    let (status, invalid) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["hhzx@hhzx.local"],
+            "subject": "Invalid attachment encoding",
+            "body_text": "body",
+            "attachments": [{"filename": "bad.bin", "data_base64": "!!not-base64!!"}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "invalid base64: {invalid}");
+    assert!(invalid["message"].as_str().unwrap().contains("Base64"));
+
+    let subject = "富文本与附件：Rust 邮局完整发件";
+    let (status, sent) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["hhzx@hhzx.local"],
+            "subject": subject,
+            "body_text": "",
+            "body_html": "<p style=\"text-align: center; color: #345678\"><b>加粗内容</b> 与普通文本</p><ul><li>列表一</li><li>列表二</li></ul><script>alert('xss')</script><a href=\"javascript:alert(1)\" onclick=\"bad()\">坏链接</a>",
+            "attachments": [
+                {"filename": "报告.txt", "content_type": "text/plain", "data_base64": "aGVsbG8gYXR0YWNobWVudA=="},
+                {"filename": "../../数据.bin", "content_type": "application/octet-stream", "data_base64": "AAECAwQ="}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rich send failed: {sent}");
+    assert_eq!(sent["data"]["status"], "sent");
+    let sent_attachments = sent["data"]["attachments"].as_array().unwrap();
+    assert_eq!(sent_attachments.len(), 2);
+    assert_eq!(sent_attachments[0]["filename"], "报告.txt");
+    assert_eq!(sent_attachments[0]["size_bytes"], 16);
+    assert_eq!(sent_attachments[1]["filename"], "数据.bin");
+    assert_eq!(
+        sent_attachments[1]["content_type"],
+        "application/octet-stream"
+    );
+    let sent_id = sent["data"]["id"].as_i64().unwrap();
+    let sent_attachment_id = sent_attachments[0]["id"].as_i64().unwrap();
+    let html = sent["data"]["body_html"].as_str().unwrap();
+    assert!(html.contains("font-family:system-ui"));
+    assert!(html.contains("<b>加粗内容</b>"));
+    assert!(html.contains("<ul>"));
+    assert!(html.contains("color:#345678") || html.contains("color: #345678"));
+    assert!(html.contains("text-align:center") || html.contains("text-align: center"));
+    assert!(!html.contains("script"));
+    assert!(!html.contains("javascript:"));
+    assert!(!html.contains("onclick"));
+    // Plain fallback was derived from sanitized HTML when omitted by the rich-text client.
+    assert!(
+        sent["data"]["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("加粗内容")
+    );
+    assert!(
+        !sent["data"]["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("alert")
+    );
+
+    let (status, sent_detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/inbox/sent/{sent_id}"),
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sent_detail["data"]["attachments"].as_array().unwrap().len(),
+        2
+    );
+
+    let (_, admin_inbox) = call(
+        &app,
+        Method::GET,
+        "/api/inbox/messages?size=50",
+        Some(&admin),
+        None,
+    )
+    .await;
+    let inbox_id = admin_inbox["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["subject"] == subject)
+        .expect("rich local message missing from recipient inbox")["id"]
+        .as_i64()
+        .unwrap();
+    let (_, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/inbox/messages/{inbox_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(detail["data"]["attachments"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["data"]["attachments"][0]["filename"], "报告.txt");
+    assert!(
+        detail["data"]["body_html"]
+            .as_str()
+            .unwrap()
+            .contains("<b>加粗内容</b>")
+    );
+    assert!(
+        !detail["data"]["body_html"]
+            .as_str()
+            .unwrap()
+            .contains("<script")
+    );
+
+    let folder = app.upload_dir.join("mail-attachments");
+    assert_eq!(
+        count_files_recursively(&folder),
+        2,
+        "one immutable blob per unique content"
+    );
+    let download = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/inbox/messages/{inbox_id}/attachments/{}",
+                    detail["data"]["attachments"][0]["id"]
+                ))
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+    let headers = download.headers().clone();
+    assert_eq!(headers.get("content-type").unwrap(), "text/plain");
+    assert_eq!(headers.get("cache-control").unwrap(), "private, no-store");
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    let disposition = headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disposition.starts_with("attachment; filename="));
+    assert!(disposition.contains("filename*=UTF-8''%E6%8A%A5%E5%91%8A.txt"));
+    let bytes = to_bytes(download.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.as_ref(), b"hello attachment");
+
+    // A different signed-in user cannot read attachments from this inbox copy.
+    let forbidden = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/inbox/messages/{inbox_id}/attachments/{}",
+                    detail["data"]["attachments"][0]["id"]
+                ))
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::NOT_FOUND);
+
+    // The sender can download from the Sent copy; deletion is reference-aware.
+    let sent_download = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/inbox/sent/{sent_id}/attachments/{sent_attachment_id}"
+                ))
+                .header("authorization", format!("Bearer {user}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent_download.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(sent_download.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"hello attachment"
+    );
+
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/inbox/messages/{inbox_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        count_files_recursively(&folder),
+        2,
+        "Sent copy still references blobs"
+    );
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/inbox/sent/{sent_id}"),
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        count_files_recursively(&folder),
+        0,
+        "unreferenced blobs are removed"
+    );
+}
+
+#[tokio::test]
+async fn mail_diagnostics_runs_real_smtp_roundtrip_and_reports_each_layer() {
+    use hhzx_blog_api::services::{inbound_mail, mta_settings::InboundRuntimeConfig};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = setup_with_config(true, false, None, None, move |config| {
+        config.inbound_smtp.enabled = true;
+        config.inbound_smtp.bind = "127.0.0.1".to_string();
+        config.inbound_smtp.port = port;
+        config.inbound_smtp.hostname = "mx.hhzx.test".to_string();
+        config.mail_direct_delivery = true;
+        config.mail_direct_smtp_port = port;
+        config.mail_direct_mx_override = Some("127.0.0.1".to_string());
+        config.mail_hostname = "mail.hhzx.test".to_string();
+        config.mail_public_ip = Some("191.124.153.54".to_string());
+    })
+    .await;
+    let server_state = app.state.clone();
+    let runtime = Arc::new(InboundRuntimeConfig {
+        hostname: app.state.config.inbound_smtp.hostname.clone(),
+        max_message_bytes: app.state.config.inbound_smtp.max_message_bytes,
+        max_recipients: app.state.config.inbound_smtp.max_recipients,
+        timeout_secs: app.state.config.inbound_smtp.timeout_secs,
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        inbound_mail::serve_with_config(listener, server_state, runtime, shutdown_rx).await;
+    });
+
+    let user = login(&app, "user1", "User@123456").await;
+    let (status, report) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/diagnostics",
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "diagnostics failed: {report}");
+    let data = &report["data"];
+    assert_eq!(
+        data["status"], "ok",
+        "unexpected diagnostics report: {report}"
+    );
+    assert_eq!(data["mailbox"]["address"], "user1@hhzx.local");
+    assert_eq!(data["delivery_mode"], "direct");
+    assert!(data["duration_ms"].is_number());
+    let checks = data["checks"].as_array().unwrap();
+    let status_of = |id: &str| {
+        checks
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("missing check {id}: {report}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(status_of("mailbox"), "pass");
+    assert_eq!(status_of("inbound"), "pass");
+    assert_eq!(status_of("outbound_channel"), "pass");
+    assert_eq!(status_of("external_route"), "skip");
+    assert_eq!(status_of("roundtrip"), "pass");
+    let subject = data["test_subject"].as_str().unwrap().to_string();
+    assert!(subject.starts_with("[收发信自检] "));
+    let message_id = data["test_message_id"].as_i64().unwrap();
+
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/inbox/messages/{message_id}"),
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "diagnostic mail not readable: {detail}"
+    );
+    assert_eq!(detail["data"]["subject"], subject);
+    assert_eq!(detail["data"]["from_email"], "user1@hhzx.local");
+    assert!(
+        detail["data"]["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("真实 SMTP 网络投递")
+    );
+    assert!(
+        detail["data"]["body_html"]
+            .as_str()
+            .unwrap()
+            .contains("font-family")
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server).await;
+}
+
+#[tokio::test]
+async fn admin_inbound_config_exposes_concrete_dns_records() {
+    let app = setup_with_config(true, false, None, None, |config| {
+        config.mail_public_ip = Some("191.124.153.54".to_string());
+    })
+    .await;
+    let admin = login(&app, "hhzx", "Admin@123456").await;
+    let (status, policy) = call(
+        &app,
+        Method::PUT,
+        "/api/admin/mailboxes/config",
+        Some(&admin),
+        Some(json!({"domain": "hhzx.top", "auto_assign": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "policy update failed: {policy}");
+    let (status, updated) = call(
+        &app,
+        Method::PUT,
+        "/api/admin/mailboxes/inbound-config",
+        Some(&admin),
+        Some(json!({
+            "enabled": true,
+            "hostname": "mail.hhzx.top",
+            "max_message_mb": 10,
+            "max_recipients": 25,
+            "timeout_secs": 60,
+            "tls_mode": "opportunistic"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "inbound update failed: {updated}");
+    assert_eq!(updated["data"]["public_ip"], "191.124.153.54");
+    let records = updated["data"]["dns_guide"].as_array().unwrap();
+    let find = |record_type: &str, host: &str| {
+        records
+            .iter()
+            .find(|item| item["record_type"] == record_type && item["host"] == host)
+            .unwrap_or_else(|| panic!("missing {record_type} {host}: {updated}"))
+            .clone()
+    };
+    assert_eq!(find("MX", "@")["value"], "mail.hhzx.top");
+    assert!(
+        find("MX", "@")["note"]
+            .as_str()
+            .unwrap()
+            .contains("优先级 10")
+    );
+    assert_eq!(find("A", "mail")["value"], "191.124.153.54");
+    assert_eq!(find("TXT", "@")["value"], "v=spf1 ip4:191.124.153.54 ~all");
+    assert_eq!(
+        find("TXT", "_dmarc")["value"],
+        "v=DMARC1; p=none; rua=mailto:admin@hhzx.top"
+    );
+    assert_eq!(find("PTR", "191.124.153.54")["value"], "mail.hhzx.top");
+
+    let (status, loaded) = call(
+        &app,
+        Method::GET,
+        "/api/admin/mailboxes/inbound-config",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(loaded["data"]["dns_guide"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn inbound_smtp_attachment_is_stored_and_downloadable_from_inbox() {
+    use hhzx_blog_api::services::{inbound_mail, mta_settings::InboundRuntimeConfig};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = setup_with_config(true, false, None, None, |config| {
+        config.inbound_smtp.enabled = true;
+        config.inbound_smtp.bind = "127.0.0.1".to_string();
+        config.inbound_smtp.port = port;
+        config.inbound_smtp.hostname = "mx.hhzx.test".to_string();
+    })
+    .await;
+    let server_state = app.state.clone();
+    let runtime = Arc::new(InboundRuntimeConfig {
+        hostname: app.state.config.inbound_smtp.hostname.clone(),
+        max_message_bytes: app.state.config.inbound_smtp.max_message_bytes,
+        max_recipients: app.state.config.inbound_smtp.max_recipients,
+        timeout_secs: app.state.config.inbound_smtp.timeout_secs,
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        inbound_mail::serve_with_config(listener, server_state, runtime, shutdown_rx).await;
+    });
+
+    let (mut reader, mut writer) = smtp_connect(port).await;
+    let (code, _) = smtp_command(&mut reader, &mut writer, "EHLO client.example.test").await;
+    assert_eq!(code, 250);
+    let (code, _) = smtp_command(
+        &mut reader,
+        &mut writer,
+        "MAIL FROM:<sender@example.test> SIZE=2048",
+    )
+    .await;
+    assert_eq!(code, 250);
+    let (code, _) = smtp_command(&mut reader, &mut writer, "RCPT TO:<hhzx@hhzx.local>").await;
+    assert_eq!(code, 250);
+    let (code, _) = smtp_command(&mut reader, &mut writer, "DATA").await;
+    assert_eq!(code, 354);
+    smtp_write(
+        &mut writer,
+        concat!(
+            "From: External Sender <sender@example.test>\r\n",
+            "To: hhzx@hhzx.local\r\n",
+            "Subject: Inbound MIME attachment\r\n",
+            "Message-ID: <inbound-attachment-1@example.test>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+            "\r\n",
+            "--mix\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>Hello <b>attachment</b> recipient.</p>\r\n",
+            "--mix\r\n",
+            "Content-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=\"report.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--mix--\r\n",
+            ".\r\n"
+        ),
+    )
+    .await;
+    let (code, lines) = smtp_read_response(&mut reader).await;
+    assert_eq!(code, 250, "attachment message not accepted: {lines:?}");
+    smtp_command(&mut reader, &mut writer, "QUIT").await;
+
+    let admin = login(&app, "hhzx", "Admin@123456").await;
+    let (_, inbox) = call(
+        &app,
+        Method::GET,
+        "/api/inbox/messages?size=50",
+        Some(&admin),
+        None,
+    )
+    .await;
+    let inbox_id = inbox["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["subject"] == "Inbound MIME attachment")
+        .expect("inbound attachment message missing")["id"]
+        .as_i64()
+        .unwrap();
+    let (status, detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/inbox/messages/{inbox_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "detail failed: {detail}");
+    let attachments = detail["data"]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["filename"], "report.pdf");
+    assert_eq!(attachments[0]["content_type"], "application/pdf");
+    assert_eq!(attachments[0]["size_bytes"], 9);
+    let attachment_id = attachments[0]["id"].as_i64().unwrap();
+    assert!(
+        !detail["data"]["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("%PDF")
+    );
+    assert!(
+        detail["data"]["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("attachment")
+    );
+
+    let download = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/inbox/messages/{inbox_id}/attachments/{attachment_id}"
+                ))
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download.headers().get("content-type").unwrap(),
+        "application/pdf"
+    );
+    let bytes = to_bytes(download.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.as_ref(), b"%PDF-1.4\n");
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), server).await;
 }

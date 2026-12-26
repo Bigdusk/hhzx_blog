@@ -219,13 +219,22 @@ pub fn build_router(state: AppState) -> Router {
                 "/inbox/messages/{id}",
                 get(inbox_controller::get_mine).delete(inbox_controller::delete_mine),
             )
+            .route(
+                "/inbox/messages/{id}/attachments/{attachment_id}",
+                get(inbox_controller::download_mine_attachment),
+            )
             .route("/inbox/send", post(inbox_controller::send_mail))
+            .route("/inbox/diagnostics", post(inbox_controller::diagnose))
             .route("/inbox/sent", get(inbox_controller::list_sent))
             .route(
                 "/inbox/sent/{id}",
                 get(inbox_controller::get_sent).delete(inbox_controller::delete_sent),
             )
             .route("/inbox/sent/{id}/retry", post(inbox_controller::retry_sent))
+            .route(
+                "/inbox/sent/{id}/attachments/{attachment_id}",
+                get(inbox_controller::download_sent_attachment),
+            )
             .route(
                 "/auth/verify-email/resend",
                 post(auth_controller::resend_verification),
@@ -398,6 +407,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/admin/mailboxes/{id}/messages/{message_id}",
                 get(inbox_controller::get_admin).delete(inbox_controller::delete_admin),
+            )
+            .route(
+                "/admin/mailboxes/{id}/messages/{message_id}/attachments/{attachment_id}",
+                get(inbox_controller::download_admin_attachment),
             )
             .route(
                 "/admin/mailboxes/{id}",

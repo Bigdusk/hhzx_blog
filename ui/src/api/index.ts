@@ -1,4 +1,4 @@
-import { request } from './http'
+import http, { request } from './http'
 import type {
   AdminArticleQuery,
   AdminComment,
@@ -21,6 +21,7 @@ import type {
   CommentItem,
   CommentPayload,
   DashboardData,
+  DiagnosticReport,
   EmailOutboxItem,
   ImportResult,
   InboundSettingsUpdate,
@@ -128,6 +129,35 @@ export const inboxApi = {
   sentGet: (id: number) => request<SentMessageDetail>({ url: `/inbox/sent/${id}`, method: 'GET' }),
   sentRemove: (id: number) => request<boolean>({ url: `/inbox/sent/${id}`, method: 'DELETE' }),
   sentRetry: (id: number) => request<SentMessageDetail>({ url: `/inbox/sent/${id}/retry`, method: 'POST' }),
+  /**
+   * 真实收发信自检：后端会探测本机 ESMTP、外发通道与公网 MX，并真实发送测试邮件，
+   * 耗时可能达到数秒，因此单请求超时放宽到 45 秒。config.timeout 由 request 原样透传给 axios。
+   */
+  diagnose: () => request<DiagnosticReport>({ url: '/inbox/diagnostics', method: 'POST', timeout: 45000 }),
+  /** 下载我的收件箱附件：响应是原始二进制 Blob，不是 ApiResponse JSON。 */
+  downloadInboxAttachment: async (messageId: number, attachmentId: number): Promise<Blob> => {
+    const response = await http.get<Blob>(
+      `/inbox/messages/${messageId}/attachments/${attachmentId}`,
+      { responseType: 'blob', timeout: 60000 },
+    )
+    return response.data
+  },
+  /** 下载我的已发送附件。 */
+  downloadSentAttachment: async (sentId: number, attachmentId: number): Promise<Blob> => {
+    const response = await http.get<Blob>(
+      `/inbox/sent/${sentId}/attachments/${attachmentId}`,
+      { responseType: 'blob', timeout: 60000 },
+    )
+    return response.data
+  },
+  /** 管理员查看他人邮箱时下载附件，必须使用管理员专属路由。 */
+  adminDownloadAttachment: async (mailboxId: number, messageId: number, attachmentId: number): Promise<Blob> => {
+    const response = await http.get<Blob>(
+      `/admin/mailboxes/${mailboxId}/messages/${messageId}/attachments/${attachmentId}`,
+      { responseType: 'blob', timeout: 60000 },
+    )
+    return response.data
+  },
 }
 
 export const articleApi = {

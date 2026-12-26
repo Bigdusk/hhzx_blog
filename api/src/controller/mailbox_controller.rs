@@ -12,13 +12,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     auth::AuthUser,
-    entity::{mail_messages, mailboxes, user},
+    entity::{mail_attachments, mail_messages, mail_sent_messages, mailboxes, user},
     error::{AppError, AppResult},
     response::{ApiResponse, PageData, normalize_page, success},
-    services::mailboxes::{
-        self as mailbox_service, MailboxAdminView, MailboxPolicyView, UserMailboxView,
-    },
     services::mta_settings::{self, InboundSettingsUpdate, InboundSettingsView},
+    services::{
+        mail_attachments as attachment_service,
+        mailboxes::{
+            self as mailbox_service, MailboxAdminView, MailboxPolicyView, UserMailboxView,
+        },
+    },
     state::AppState,
     utils::{
         now,
@@ -474,15 +477,61 @@ pub async fn remove(
                 .to_string(),
         ));
     }
+    // Removing a mailbox removes both inbox copies and its Sent records; collect content keys so
+    // files shared with another mailbox's copy survive while unreferenced blobs are cleaned up.
+    let inbox_ids = mail_messages::Entity::find()
+        .filter(mail_messages::Column::MailboxId.eq(target.id))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    let sent_ids = mail_sent_messages::Entity::find()
+        .filter(mail_sent_messages::Column::MailboxId.eq(target.id))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|row| row.id)
+        .collect::<Vec<_>>();
+    let mut attachment_select = mail_attachments::Entity::find();
+    if !inbox_ids.is_empty() {
+        attachment_select = attachment_select.filter(
+            Condition::any()
+                .add(mail_attachments::Column::InboxMessageId.is_in(inbox_ids.clone()))
+                .add(mail_attachments::Column::SentMessageId.is_in(sent_ids.clone())),
+        );
+    } else if !sent_ids.is_empty() {
+        attachment_select = attachment_select
+            .filter(mail_attachments::Column::SentMessageId.is_in(sent_ids.clone()));
+    } else {
+        attachment_select = attachment_select.filter(mail_attachments::Column::Id.eq(-1));
+    }
+    let attachment_rows = attachment_select.all(&state.db).await?;
+    let cleanup_keys = attachment_rows
+        .iter()
+        .map(|row| row.storage_key.clone())
+        .collect::<Vec<_>>();
+    let attachment_ids = attachment_rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let txn = state.db.begin().await?;
+    if !attachment_ids.is_empty() {
+        mail_attachments::Entity::delete_many()
+            .filter(mail_attachments::Column::Id.is_in(attachment_ids))
+            .exec(&txn)
+            .await?;
+    }
     mail_messages::Entity::delete_many()
         .filter(mail_messages::Column::MailboxId.eq(target.id))
+        .exec(&txn)
+        .await?;
+    mail_sent_messages::Entity::delete_many()
+        .filter(mail_sent_messages::Column::MailboxId.eq(target.id))
         .exec(&txn)
         .await?;
     mailboxes::Entity::delete_by_id(target.id)
         .exec(&txn)
         .await?;
     txn.commit().await?;
+    attachment_service::cleanup_keys(&state, &cleanup_keys).await;
     Ok(success(true))
 }
 
@@ -561,7 +610,12 @@ pub async fn inbound_config(
 ) -> AppResult<Json<ApiResponse<InboundSettingsView>>> {
     let settings =
         mta_settings::load(&state.db, &state.config.inbound_smtp, &state.config.mailbox).await?;
-    Ok(success(settings.view()))
+    let policy = mailbox_service::resolve_policy(&state.db, &state.config.mailbox).await?;
+    Ok(success(mta_settings::attach_dns_guide(
+        settings.view(),
+        &policy.domain,
+        state.config.mail_public_ip.as_deref(),
+    )))
 }
 
 pub async fn update_inbound_config(
@@ -582,7 +636,12 @@ pub async fn apply_inbound_update(
     let updated = mta_settings::validate_update(existing, payload)?;
     mta_settings::save(&state.db, &updated).await?;
     state.notify_inbound_changed();
-    Ok(updated.view())
+    let policy = mailbox_service::resolve_policy(&state.db, &state.config.mailbox).await?;
+    Ok(mta_settings::attach_dns_guide(
+        updated.view(),
+        &policy.domain,
+        state.config.mail_public_ip.as_deref(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

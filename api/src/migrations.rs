@@ -21,6 +21,7 @@ impl MigratorTrait for Migrator {
             Box::new(V040Mailboxes),
             Box::new(V041InboundMail),
             Box::new(V042OutboundMail),
+            Box::new(V043MailAttachments),
         ]
     }
 }
@@ -1025,6 +1026,88 @@ impl MigrationTrait for V042OutboundMail {
             "mail_sent_messages",
             "status",
             "idx_mail_sent_status",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Ok(())
+    }
+}
+
+struct V043MailAttachments;
+
+impl MigrationName for V043MailAttachments {
+    fn name(&self) -> &str {
+        "v043_mail_attachments"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for V043MailAttachments {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        if !manager.has_table("mail_attachments").await? {
+            manager
+                .create_table(
+                    Table::create()
+                        .table(Alias::new("mail_attachments"))
+                        .if_not_exists()
+                        .col(id_column())
+                        .col(
+                            ColumnDef::new(Alias::new("sent_message_id"))
+                                .big_integer()
+                                .null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("inbox_message_id"))
+                                .big_integer()
+                                .null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("filename"))
+                                .string_len(255)
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("content_type"))
+                                .string_len(128)
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("size_bytes"))
+                                .big_integer()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("storage_key"))
+                                .string_len(64)
+                                .not_null(),
+                        )
+                        .col(ColumnDef::new(Alias::new("created_at")).date_time().null())
+                        .to_owned(),
+                )
+                .await?;
+        }
+        add_normal_index(
+            manager,
+            "mail_attachments",
+            "sent_message_id",
+            "idx_mail_attachments_sent",
+        )
+        .await?;
+        add_normal_index(
+            manager,
+            "mail_attachments",
+            "inbox_message_id",
+            "idx_mail_attachments_inbox",
+        )
+        .await?;
+        add_normal_index(
+            manager,
+            "mail_attachments",
+            "storage_key",
+            "idx_mail_attachments_storage",
         )
         .await?;
         Ok(())

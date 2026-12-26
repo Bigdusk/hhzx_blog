@@ -49,6 +49,18 @@ export interface InboundSettingsView {
   tls_mode: InboundTlsMode | string
   tls_cert_configured: boolean
   tls_key_configured: boolean
+  public_ip: string | null
+  dns_guide: DnsRecordGuide[]
+}
+
+/** 上线检查清单中的一条 DNS / PTR 记录，完全由服务端生成。 */
+export interface DnsRecordGuide {
+  record_type: string
+  /** 相对邮箱域名的主机记录（@、mail、_dmarc），PTR 记录为公网 IP。 */
+  host: string
+  /** 可直接粘贴到域名/反向解析控制台的记录值。 */
+  value: string
+  note: string
 }
 
 export interface InboundSettingsUpdate {
@@ -124,9 +136,18 @@ export interface InboxMessageDetail extends InboxMessageSummary {
   to_email: string
   body_text: string
   body_html: string | null
+  attachments: MailAttachment[]
 }
 
 export type DeliveryMode = 'direct' | 'relay' | 'outbox'
+
+/** 已存储的邮件附件元数据（下载时通过专用二进制接口获取内容）。 */
+export interface MailAttachment {
+  id: number
+  filename: string
+  content_type: string
+  size_bytes: number
+}
 
 export interface InboxPage {
   mailbox: UserMailboxView | null
@@ -164,6 +185,7 @@ export interface SentMessageDetail extends SentMessageSummary {
   message_id: string | null
   body_text: string
   body_html: string | null
+  attachments: MailAttachment[]
 }
 
 export interface SentPage {
@@ -181,6 +203,62 @@ export interface SendMailPayload {
   bcc?: string[]
   subject: string
   body_text: string
+  /** 富文本编辑器的 innerHTML（后端会按白名单清洗）。 */
+  body_html?: string
+  attachments?: MailAttachmentUpload[]
+}
+
+/** 写信时随 JSON 提交的附件：data_base64 为不含 data URL 前缀的纯 Base64。 */
+export interface MailAttachmentUpload {
+  filename: string
+  content_type?: string
+  data_base64: string
+}
+
+/** 写信窗口中已选择、正在读取或已读成 Base64 的附件。 */
+export interface ComposerAttachment {
+  uid: string
+  filename: string
+  contentType: string
+  size: number
+  file: File
+  dataBase64: string
+  reading: boolean
+}
+
+/** 写信窗口暴露给 AdminInbox 的草稿快照（正文直接取自编辑器 DOM）。 */
+export interface ComposerDraft {
+  to: string
+  cc: string
+  bcc: string
+  subject: string
+  bodyHtml: string
+  bodyText: string
+  attachments: ComposerAttachment[]
+}
+
+export type DiagnosticOverallStatus = 'ok' | 'warning' | 'error'
+export type DiagnosticCheckStatus = 'pass' | 'warn' | 'fail' | 'skip'
+
+export interface DiagnosticCheck {
+  id: string
+  label: string
+  status: DiagnosticCheckStatus | string
+  summary: string
+  detail: string
+}
+
+/** POST /api/inbox/diagnostics 的真实探测报告。 */
+export interface DiagnosticReport {
+  status: DiagnosticOverallStatus | string
+  summary: string
+  checked_at: string
+  duration_ms: number
+  mailbox: UserMailboxView | null
+  delivery_mode: DeliveryMode
+  checks: DiagnosticCheck[]
+  test_message_id: number | null
+  test_subject: string | null
 }
 
 export interface Profile {
