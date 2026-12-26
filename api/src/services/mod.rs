@@ -12,5 +12,6 @@ pub mod metrics;
 pub mod mta_settings;
 pub mod notifications;
 pub mod offsite_backup;
+pub mod outbound_mail;
 pub mod search;
 pub mod seo_push;

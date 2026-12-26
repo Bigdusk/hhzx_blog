@@ -7,7 +7,7 @@ use hhzx_blog_api::{
     controller::{article_controller, settings_controller},
     database,
     router::build_router,
-    services::{inbound_mail, index_check, jobs, mail, offsite_backup},
+    services::{inbound_mail, index_check, jobs, mail, offsite_backup, outbound_mail},
     state::AppState,
 };
 use tokio::net::TcpListener;
@@ -58,6 +58,9 @@ async fn main() -> Result<()> {
             interval.tick().await;
             if let Err(error) = mail::retry_due_emails(&mail_state, 20).await {
                 tracing::warn!(error = ?error, "outbox e-mail worker sweep failed");
+            }
+            if let Err(error) = outbound_mail::retry_due_sent(&mail_state, 20).await {
+                tracing::warn!(error = ?error, "user mail delivery worker sweep failed");
             }
         }
     });

@@ -441,7 +441,7 @@ const columns: DataTableColumns<MailboxItem> = [
         <p class="eyebrow">ASSIGNMENT POLICY</p>
         <h2>注册自动分配规则</h2>
         <p>开启自动分配后，新注册用户无需填写联系邮箱，系统会按「用户名@默认域名」分配地址；若地址已被占用会自动追加数字后缀。关闭后，新用户必须填写联系邮箱，邮箱地址只能由管理员创建和绑定。</p>
-        <p class="config-note">修改默认域名只影响之后新分配的地址，不会改写已有邮箱。真实收信的开关、MX 主机名、STARTTLS 证书、体积与会话限制都在「收信网关」中直接配置并自动同步内置 Postfix；发信与验证码通知仍使用出站 SMTP。</p>
+        <p class="config-note">修改默认域名只影响之后新分配的地址，不会改写已有邮箱。收信开关、MX 主机名、体积与会话限制都在「收信网关」中直接配置，由纯 Rust 内置 ESMTP 收信服务（端口 25，动态查询邮箱目录）应用；外发邮件由 Lettre 负责投递。</p>
       </div>
       <div class="config-form">
         <div class="config-field">

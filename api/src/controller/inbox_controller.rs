@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     auth::AuthUser,
-    entity::{mail_messages, mailboxes},
+    entity::{mail_messages, mail_sent_messages, mailboxes},
     error::{AppError, AppResult},
     response::{ApiResponse, normalize_page, success},
-    services::mailboxes::UserMailboxView,
+    services::{
+        mailboxes::UserMailboxView,
+        outbound_mail::{self, validate_body, validate_recipients, validate_subject},
+    },
     state::AppState,
     utils::{format_datetime, now},
 };
@@ -50,6 +53,67 @@ pub struct InboxPage {
     pub unread: u64,
     pub page: u64,
     pub size: u64,
+    pub delivery_mode: String,
+    pub delivery_available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SentMessageSummary {
+    pub id: i64,
+    pub mailbox_id: i64,
+    pub from_email: String,
+    pub from_name: Option<String>,
+    pub to_emails: Vec<String>,
+    pub cc_emails: Vec<String>,
+    pub bcc_emails: Vec<String>,
+    pub subject: String,
+    pub preview: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub created_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub sent_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SentMessageDetail {
+    #[serde(flatten)]
+    pub summary: SentMessageSummary,
+    pub message_id: Option<String>,
+    pub body_text: String,
+    pub body_html: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SentPage {
+    pub items: Vec<SentMessageSummary>,
+    pub total: u64,
+    pub page: u64,
+    pub size: u64,
+    pub delivery_mode: String,
+    pub delivery_available: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMailPayload {
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SentQuery {
+    pub page: Option<u64>,
+    pub size: Option<u64>,
+    pub keyword: Option<String>,
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +147,47 @@ impl From<&mail_messages::Model> for InboxMessageDetail {
         Self {
             summary: InboxMessageSummary::from(model),
             to_email: model.to_email.clone(),
+            body_text: model.body_text.clone(),
+            body_html: model.body_html.clone(),
+        }
+    }
+}
+
+fn decode_address_list(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+impl From<&mail_sent_messages::Model> for SentMessageSummary {
+    fn from(model: &mail_sent_messages::Model) -> Self {
+        Self {
+            id: model.id,
+            mailbox_id: model.mailbox_id,
+            from_email: model.from_email.clone(),
+            from_name: model.from_name.clone(),
+            to_emails: decode_address_list(&model.to_emails),
+            cc_emails: decode_address_list(&model.cc_emails),
+            bcc_emails: decode_address_list(&model.bcc_emails),
+            subject: model.subject.clone(),
+            preview: crate::utils::text::markdown_excerpt(&model.body_text, 180),
+            status: model.status.clone(),
+            error: model
+                .error
+                .as_deref()
+                .map(|value| value.chars().take(500).collect()),
+            attempts: model.attempts,
+            max_attempts: model.max_attempts,
+            created_at: format_datetime(model.created_at),
+            last_attempt_at: format_datetime(model.last_attempt_at),
+            sent_at: format_datetime(model.sent_at),
+        }
+    }
+}
+
+impl From<&mail_sent_messages::Model> for SentMessageDetail {
+    fn from(model: &mail_sent_messages::Model) -> Self {
+        Self {
+            summary: SentMessageSummary::from(model),
+            message_id: model.message_id.clone(),
             body_text: model.body_text.clone(),
             body_html: model.body_html.clone(),
         }
@@ -155,6 +260,8 @@ async fn build_page(
         unread,
         page,
         size,
+        delivery_mode: outbound_mail::delivery_mode(state).to_string(),
+        delivery_available: outbound_mail::delivery_available(state),
     })
 }
 
@@ -172,6 +279,8 @@ pub async fn list_mine(
             unread: 0,
             page,
             size,
+            delivery_mode: outbound_mail::delivery_mode(&state).to_string(),
+            delivery_available: outbound_mail::delivery_available(&state),
         }));
     };
     let mailbox_view = UserMailboxView::from(mailbox.clone());
@@ -218,6 +327,168 @@ pub async fn read_all_mine(
     };
     let updated = mark_all_read(&state, mailbox.id).await?;
     Ok(success(updated))
+}
+
+/// Send a real e-mail from the signed-in user's assigned mailbox.
+pub async fn send_mail(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Json(payload): Json<SendMailPayload>,
+) -> AppResult<Json<ApiResponse<SentMessageDetail>>> {
+    let mailbox = mailbox_for_user(&state, auth.user.id)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("当前账号尚未分配邮箱地址，无法发信".to_string()))?;
+    if mailbox.status != crate::services::mailboxes::STATUS_ACTIVE {
+        return Err(AppError::Forbidden("当前邮箱已停用，无法发信".to_string()));
+    }
+    let (to, cc, bcc) = validate_recipients(&payload.to, &payload.cc, &payload.bcc)?;
+    let subject = validate_subject(&payload.subject)?;
+    let body_text = validate_body(&payload.body_text)?;
+    let from_name = mailbox
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            auth.user
+                .nickname
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or(&auth.user.username);
+    let row = outbound_mail::queue_and_send_user_mail(
+        &state,
+        &mailbox,
+        outbound_mail::NewUserMail {
+            from_name: Some(from_name.to_string()),
+            to,
+            cc,
+            bcc,
+            subject,
+            body_text,
+        },
+    )
+    .await?;
+    Ok(success(SentMessageDetail::from(&row)))
+}
+
+pub async fn list_sent(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Query(query): Query<SentQuery>,
+) -> AppResult<Json<ApiResponse<SentPage>>> {
+    let (page, size) = normalize_page(query.page, query.size, 20, 100);
+    let Some(mailbox) = mailbox_for_user(&state, auth.user.id).await? else {
+        return Ok(success(SentPage {
+            items: Vec::new(),
+            total: 0,
+            page,
+            size,
+            delivery_mode: outbound_mail::delivery_mode(&state).to_string(),
+            delivery_available: outbound_mail::delivery_available(&state),
+        }));
+    };
+    let mut select = mail_sent_messages::Entity::find()
+        .filter(mail_sent_messages::Column::MailboxId.eq(mailbox.id));
+    if let Some(keyword) = query
+        .keyword
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if keyword.chars().count() > 60 {
+            return Err(AppError::BadRequest(
+                "搜索关键字不能超过 60 个字符".to_string(),
+            ));
+        }
+        let pattern = format!("%{keyword}%");
+        select = select.filter(
+            Condition::any()
+                .add(mail_sent_messages::Column::Subject.like(&pattern))
+                .add(mail_sent_messages::Column::ToEmails.like(&pattern))
+                .add(mail_sent_messages::Column::BodyText.like(&pattern)),
+        );
+    }
+    if let Some(status) = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !matches!(status, "pending" | "outbox" | "sent" | "failed" | "bounced") {
+            return Err(AppError::BadRequest("发件状态筛选值不正确".to_string()));
+        }
+        select = select.filter(mail_sent_messages::Column::Status.eq(status));
+    }
+    let paginator = select
+        .order_by_desc(mail_sent_messages::Column::CreatedAt)
+        .order_by_desc(mail_sent_messages::Column::Id)
+        .paginate(&state.db, size);
+    let total = paginator.num_items().await?;
+    let rows = paginator.fetch_page(page - 1).await?;
+    Ok(success(SentPage {
+        items: rows.iter().map(SentMessageSummary::from).collect(),
+        total,
+        page,
+        size,
+        delivery_mode: outbound_mail::delivery_mode(&state).to_string(),
+        delivery_available: outbound_mail::delivery_available(&state),
+    }))
+}
+
+pub async fn get_sent(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<ApiResponse<SentMessageDetail>>> {
+    let mailbox = mailbox_for_user(&state, auth.user.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("当前账号尚未分配邮箱地址".to_string()))?;
+    let row = mail_sent_messages::Entity::find()
+        .filter(mail_sent_messages::Column::Id.eq(id))
+        .filter(mail_sent_messages::Column::MailboxId.eq(mailbox.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("发件记录不存在".to_string()))?;
+    Ok(success(SentMessageDetail::from(&row)))
+}
+
+pub async fn delete_sent(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<ApiResponse<bool>>> {
+    let mailbox = mailbox_for_user(&state, auth.user.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("当前账号尚未分配邮箱地址".to_string()))?;
+    let result = mail_sent_messages::Entity::delete_many()
+        .filter(mail_sent_messages::Column::Id.eq(id))
+        .filter(mail_sent_messages::Column::MailboxId.eq(mailbox.id))
+        .exec(&state.db)
+        .await?;
+    if result.rows_affected == 0 {
+        return Err(AppError::NotFound("发件记录不存在".to_string()));
+    }
+    Ok(success(true))
+}
+
+pub async fn retry_sent(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthUser>,
+    Path(id): Path<i64>,
+) -> AppResult<Json<ApiResponse<SentMessageDetail>>> {
+    let mailbox = mailbox_for_user(&state, auth.user.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("当前账号尚未分配邮箱地址".to_string()))?;
+    let owned = mail_sent_messages::Entity::find()
+        .filter(mail_sent_messages::Column::Id.eq(id))
+        .filter(mail_sent_messages::Column::MailboxId.eq(mailbox.id))
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("发件记录不存在".to_string()))?;
+    let updated = outbound_mail::retry_sent_now(&state, owned.id).await?;
+    Ok(success(SentMessageDetail::from(&updated)))
 }
 
 pub async fn list_admin(

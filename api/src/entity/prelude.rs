@@ -14,6 +14,7 @@ pub use super::email_outbox::Entity as EmailOutbox;
 pub use super::email_tokens::Entity as EmailTokens;
 pub use super::k_v::Entity as KV;
 pub use super::mail_messages::Entity as MailMessages;
+pub use super::mail_sent_messages::Entity as MailSentMessages;
 pub use super::mailboxes::Entity as Mailboxes;
 pub use super::media::Entity as Media;
 pub use super::notification_jobs::Entity as NotificationJobs;

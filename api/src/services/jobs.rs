@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     entity::{article, comment, notification_jobs},
     error::{AppError, AppResult},
-    services::{mail, notifications},
+    services::{mail, notifications, outbound_mail},
     state::AppState,
     utils::now,
 };
@@ -282,5 +282,6 @@ pub async fn process_due_jobs(state: &AppState, limit: usize) -> AppResult<usize
 pub async fn run_worker_tick(state: &AppState) -> AppResult<(usize, usize)> {
     let jobs = process_due_jobs(state, 20).await?;
     let emails = mail::retry_due_emails(state, 20).await?;
+    let _ = outbound_mail::retry_due_sent(state, 20).await?;
     Ok((jobs, emails))
 }

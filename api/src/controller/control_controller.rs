@@ -19,7 +19,7 @@ use crate::{
         features::{self, SiteFeatures, SiteFeaturesUpdate},
         index_check, jobs, mail, mailboxes as mailbox_service,
         mta_settings::{self, InboundSettingsUpdate, InboundSettingsView},
-        offsite_backup,
+        offsite_backup, outbound_mail,
     },
     state::AppState,
 };
@@ -401,9 +401,12 @@ pub async fn perform_action(
         "emails.retry_due" => {
             let limit = payload.limit.unwrap_or(20).clamp(1, 100);
             let attempted = mail::retry_due_emails(&state, limit).await?;
+            let user_attempted = outbound_mail::retry_due_sent(&state, limit).await?;
             (
-                format!("本轮发件箱重试 {attempted} 封（上限 {limit}）"),
-                json!({"attempted": attempted, "limit": limit}),
+                format!(
+                    "本轮邮件重试：系统发件箱 {attempted} 封、用户发件 {user_attempted} 封（上限 {limit}）"
+                ),
+                json!({"attempted": attempted, "user_attempted": user_attempted, "limit": limit}),
             )
         }
         "media.cleanup_orphans" => {

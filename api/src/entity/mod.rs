@@ -16,6 +16,7 @@ pub mod email_outbox;
 pub mod email_tokens;
 pub mod k_v;
 pub mod mail_messages;
+pub mod mail_sent_messages;
 pub mod mailboxes;
 pub mod media;
 pub mod notification_jobs;

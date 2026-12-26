@@ -143,6 +143,11 @@ async fn setup_with_config(
             max_recipients: 25,
             timeout_secs: 10,
         },
+        mail_direct_delivery: false,
+        mail_direct_smtp_port: 25,
+        mail_direct_mx_override: None,
+        mail_hostname: "mail.test".to_string(),
+        mail_default_from: "Hhzx Blog <no-reply@hhzx.local>".to_string(),
         mta_runtime_file: None,
         setup_token: None,
     };
@@ -7937,4 +7942,295 @@ async fn newsletter_confirmation_tokens_expire_after_24_hours_and_can_be_reissue
         .unwrap()
         .unwrap();
     assert_eq!(stored.status, "confirmed");
+}
+
+#[tokio::test]
+async fn webmail_sends_to_local_mailboxes_and_records_sent_folder() {
+    let app = setup().await;
+    let admin = login(&app, "hhzx", "Admin@123456").await;
+    let user = login(&app, "user1", "User@123456").await;
+
+    let (status, sent) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["hhzx@hhzx.local"],
+            "cc": ["user1@hhzx.local"],
+            "bcc": [],
+            "subject": "Local mailbox delivery from webmail",
+            "body_text": "Hello from the Rust mail system.\nSecond line."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "webmail send failed: {sent}");
+    assert_eq!(sent["data"]["status"], "sent");
+    assert_eq!(sent["data"]["from_email"], "user1@hhzx.local");
+    assert_eq!(sent["data"]["to_emails"][0], "hhzx@hhzx.local");
+    assert_eq!(sent["data"]["cc_emails"][0], "user1@hhzx.local");
+    assert!(sent["data"]["sent_at"].is_string());
+    assert!(
+        sent["data"]["message_id"]
+            .as_str()
+            .unwrap()
+            .contains("@mail.test>")
+    );
+    let sent_id = sent["data"]["id"].as_i64().unwrap();
+
+    // Both local To and Cc recipients receive independent copies in their real inbox.
+    let (_, admin_inbox) = call(
+        &app,
+        Method::GET,
+        "/api/inbox/messages?size=50",
+        Some(&admin),
+        None,
+    )
+    .await;
+    let admin_copy = admin_inbox["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["subject"] == "Local mailbox delivery from webmail")
+        .cloned()
+        .expect("administrator mailbox did not receive the local message");
+    assert_eq!(admin_copy["from_email"], "user1@hhzx.local");
+    let (_, admin_detail) = call(
+        &app,
+        Method::GET,
+        &format!("/api/inbox/messages/{}", admin_copy["id"]),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert!(
+        admin_detail["data"]["body_text"]
+            .as_str()
+            .unwrap()
+            .contains("Hello from the Rust mail system.")
+    );
+    let (_, user_inbox) = call(
+        &app,
+        Method::GET,
+        "/api/inbox/messages?size=50",
+        Some(&user),
+        None,
+    )
+    .await;
+    assert!(
+        user_inbox["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["subject"] == "Local mailbox delivery from webmail")
+    );
+
+    // Sent folder belongs to the sender. Another account cannot read or delete it.
+    let (status, sent_list) = call(
+        &app,
+        Method::GET,
+        "/api/inbox/sent?size=50",
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "sent list failed: {sent_list}");
+    assert_eq!(sent_list["data"]["delivery_mode"], "outbox");
+    assert_eq!(sent_list["data"]["delivery_available"], false);
+    assert!(
+        sent_list["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == sent_id && item["status"] == "sent")
+    );
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/inbox/sent/{sent_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/inbox/sent/{sent_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Without relay or direct delivery configured, external mail is recorded as outbox only.
+    let (status, queued) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["external@example.test"],
+            "subject": "Queued external mail",
+            "body_text": "Waiting for an outbound transport."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "external queue failed: {queued}");
+    assert_eq!(queued["data"]["status"], "outbox");
+    let queued_id = queued["data"]["id"].as_i64().unwrap();
+    let (status, retry_error) = call(
+        &app,
+        Method::POST,
+        &format!("/api/inbox/sent/{queued_id}/retry"),
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        retry_error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("尚未配置")
+    );
+
+    let (status, _) = call(
+        &app,
+        Method::DELETE,
+        &format!("/api/inbox/sent/{sent_id}"),
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn webmail_direct_mx_delivery_uses_lettre_and_retry_records_failures() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = tokio::io::BufReader::new(read_half);
+        write_half
+            .write_all(b"220 mock-mx ESMTP\r\n")
+            .await
+            .unwrap();
+        let mut commands = Vec::new();
+        let mut data = String::new();
+        let mut in_data = false;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            if in_data {
+                if line == ".\r\n" || line == ".\n" {
+                    in_data = false;
+                    write_half.write_all(b"250 2.0.0 queued\r\n").await.unwrap();
+                } else {
+                    data.push_str(&line);
+                }
+                continue;
+            }
+            let upper = line.trim().to_ascii_uppercase();
+            commands.push(line.trim().to_string());
+            if upper.starts_with("EHLO") {
+                write_half
+                    .write_all(b"250-mock-mx\r\n250 SIZE 10485760\r\n")
+                    .await
+                    .unwrap();
+            } else if upper.starts_with("HELO") {
+                write_half.write_all(b"250 mock-mx\r\n").await.unwrap();
+            } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                write_half.write_all(b"250 2.1.0 OK\r\n").await.unwrap();
+            } else if upper == "DATA" {
+                write_half
+                    .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await
+                    .unwrap();
+                in_data = true;
+            } else if upper.starts_with("QUIT") {
+                write_half.write_all(b"221 Bye\r\n").await.unwrap();
+                break;
+            } else {
+                write_half.write_all(b"250 OK\r\n").await.unwrap();
+            }
+        }
+        (commands, data)
+    });
+
+    let app = setup_with_config(true, false, None, None, move |config| {
+        config.mail_direct_delivery = true;
+        config.mail_direct_smtp_port = mock_port;
+        config.mail_direct_mx_override = Some("127.0.0.1".to_string());
+        config.mail_hostname = "mail.test".to_string();
+    })
+    .await;
+    let user = login(&app, "user1", "User@123456").await;
+    let (status, sent) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["external@example.test"],
+            "subject": "Direct MX delivery through Lettre",
+            "body_text": "Hello via direct MX transport."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "direct send failed: {sent}");
+    assert_eq!(sent["data"]["status"], "sent");
+    assert_eq!(sent["data"]["attempts"], 1);
+    assert!(sent["data"]["sent_at"].is_string());
+    let (commands, data) = mock_server.await.unwrap();
+    let joined = commands.join("\n");
+    assert!(
+        joined.contains("MAIL FROM:<user1@hhzx.local>"),
+        "unexpected MAIL FROM: {joined}"
+    );
+    assert!(
+        joined.contains("RCPT TO:<external@example.test>"),
+        "unexpected RCPT TO: {joined}"
+    );
+    assert!(data.contains("Subject: Direct MX delivery through Lettre"));
+    assert!(data.contains("Hello via direct MX transport."));
+
+    // The mock MX has stopped listening. A second external send must fail transiently, be kept in
+    // the Sent folder with failure details, and a manual retry must increment attempts.
+    let (status, failed) = call(
+        &app,
+        Method::POST,
+        "/api/inbox/send",
+        Some(&user),
+        Some(json!({
+            "to": ["external2@example.test"],
+            "subject": "Direct MX failure path",
+            "body_text": "This one should be retried."
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "failed send request broke: {failed}"
+    );
+    assert_eq!(failed["data"]["status"], "failed", "{failed}");
+    assert!(failed["data"]["error"].as_str().unwrap().contains("直投"));
+    let failed_id = failed["data"]["id"].as_i64().unwrap();
+    let (status, retried) = call(
+        &app,
+        Method::POST,
+        &format!("/api/inbox/sent/{failed_id}/retry"),
+        Some(&user),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "retry failed: {retried}");
+    assert_eq!(retried["data"]["status"], "failed");
+    assert!(retried["data"]["attempts"].as_i64().unwrap() >= 2);
 }

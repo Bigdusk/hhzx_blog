@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "hhzx_blog_api"
 version = "0.3.0"
 edition = "2024"
@@ -31,3 +31,4 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 thiserror = "2.0.23"
 anyhow = "1.0.105"
 mailparse = { version = "0.19.0", default-features = false }
+hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "system-config"] }

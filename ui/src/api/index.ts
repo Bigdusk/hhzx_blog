@@ -48,6 +48,9 @@ import type {
   SeoPushUpdatePayload,
   RoleItem,
   RolePayload,
+  SendMailPayload,
+  SentMessageDetail,
+  SentPage,
   SetupPayload,
   SiteSettings,
   SubscriberItem,
@@ -119,6 +122,12 @@ export const inboxApi = {
     request<boolean>({ url: `/admin/mailboxes/${mailboxId}/messages/${messageId}`, method: 'DELETE' }),
   adminReadAll: (mailboxId: number) =>
     request<number>({ url: `/admin/mailboxes/${mailboxId}/messages/read-all`, method: 'POST' }),
+  send: (data: SendMailPayload) => request<SentMessageDetail>({ url: '/inbox/send', method: 'POST', data }),
+  sentList: (params: { page?: number; size?: number; keyword?: string; status?: string } = {}) =>
+    request<SentPage>({ url: '/inbox/sent', method: 'GET', params }),
+  sentGet: (id: number) => request<SentMessageDetail>({ url: `/inbox/sent/${id}`, method: 'GET' }),
+  sentRemove: (id: number) => request<boolean>({ url: `/inbox/sent/${id}`, method: 'DELETE' }),
+  sentRetry: (id: number) => request<SentMessageDetail>({ url: `/inbox/sent/${id}/retry`, method: 'POST' }),
 }
 
 export const articleApi = {

@@ -20,7 +20,7 @@ use crate::{
 /// Serializes manual retries inside one process so two clicks cannot send the same row twice.
 static OUTBOX_RETRY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn is_permanent_bounce(error: &str) -> bool {
+pub(crate) fn is_permanent_bounce(error: &str) -> bool {
     let lower = error.to_lowercase();
     lower.contains("permanent failure")
         || lower.contains("mailbox unavailable")
@@ -31,7 +31,7 @@ fn is_permanent_bounce(error: &str) -> bool {
             .any(|code| lower.contains(code))
 }
 
-fn next_retry_time(attempts: i32) -> chrono::NaiveDateTime {
+pub(crate) fn next_retry_time(attempts: i32) -> chrono::NaiveDateTime {
     let exponent = attempts.saturating_sub(1).clamp(0, 7) as u32;
     let minutes = (5_i64 * 2_i64.pow(exponent)).min(1440);
     now() + Duration::minutes(minutes)
@@ -105,6 +105,62 @@ async fn attempt_smtp(
             }
         };
     }
+    if state.config.mail_direct_delivery {
+        let from = state
+            .config
+            .mail_default_from
+            .parse::<Mailbox>()
+            .map_err(|error| {
+                AppError::Internal(anyhow::anyhow!("MAIL_DEFAULT_FROM 格式错误: {error}"))
+            })?;
+        let to = to_email
+            .parse::<Mailbox>()
+            .map_err(|error| AppError::BadRequest(format!("收件人邮箱格式错误: {error}")))?;
+        let builder = Message::builder().from(from).to(to).subject(subject);
+        let message = if let Some(html) = body_html {
+            builder
+                .multipart(MultiPart::alternative_plain_html(
+                    body_text.to_string(),
+                    html.to_string(),
+                ))
+                .map_err(|error| AppError::Internal(anyhow::anyhow!("构造邮件失败: {error}")))?
+        } else {
+            builder
+                .header(ContentType::TEXT_PLAIN)
+                .body(body_text.to_string())
+                .map_err(|error| AppError::Internal(anyhow::anyhow!("构造邮件失败: {error}")))?
+        };
+        let envelope = message.envelope();
+        let from_address = envelope
+            .from()
+            .map(|address| address.to_string())
+            .unwrap_or_default();
+        let recipients = envelope
+            .to()
+            .iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>();
+        let raw = message.formatted();
+        return match crate::services::outbound_mail::deliver_raw_external(
+            state,
+            &from_address,
+            &recipients,
+            raw.as_ref(),
+        )
+        .await
+        {
+            Ok(()) => Ok(("sent".to_string(), None)),
+            Err(error) => {
+                tracing::error!(error = %error, to = to_email, "Lettre MX 直投失败，邮件保留在发件箱");
+                let status = if is_permanent_bounce(&error) {
+                    "bounced"
+                } else {
+                    "failed"
+                };
+                Ok((status.to_string(), Some(error.chars().take(2000).collect())))
+            }
+        };
+    }
     // Never print transactional bodies here: verification/reset messages contain one-time tokens.
     tracing::info!(
         to = to_email,
@@ -124,7 +180,8 @@ async fn deliver(
     let timestamp = now();
     let (status, error_message) =
         attempt_smtp(state, to_email, subject, body_text, body_html).await?;
-    let attempts = if state.config.smtp.is_some() { 1 } else { 0 };
+    let attempted = state.config.smtp.is_some() || state.config.mail_direct_delivery;
+    let attempts = if attempted { 1 } else { 0 };
     let next_attempt_at = if status == "failed" {
         Some(next_retry_time(attempts))
     } else {
@@ -143,11 +200,7 @@ async fn deliver(
         attempts: Set(attempts),
         max_attempts: Set(5),
         next_attempt_at: Set(next_attempt_at),
-        last_attempt_at: Set(if state.config.smtp.is_some() {
-            Some(timestamp)
-        } else {
-            None
-        }),
+        last_attempt_at: Set(if attempted { Some(timestamp) } else { None }),
         bounced_at: Set(if is_bounced { Some(timestamp) } else { None }),
     }
     .insert(&state.db)
@@ -174,7 +227,7 @@ pub async fn retry_outbox_email(state: &AppState, id: i64) -> AppResult<email_ou
             "该邮件已被判定为永久退信，不再重试".to_string(),
         ));
     }
-    if state.config.smtp.is_none() {
+    if state.config.smtp.is_none() && !state.config.mail_direct_delivery {
         return Err(AppError::BadRequest(
             "尚未配置 SMTP，无法重试发送".to_string(),
         ));
@@ -218,7 +271,7 @@ pub async fn retry_outbox_email(state: &AppState, id: i64) -> AppResult<email_ou
 
 /// Worker entry point: retries due failed/outbox rows with exponential backoff.
 pub async fn retry_due_emails(state: &AppState, limit: usize) -> AppResult<usize> {
-    if state.config.smtp.is_none() {
+    if state.config.smtp.is_none() && !state.config.mail_direct_delivery {
         return Ok(0);
     }
     let timestamp = now();

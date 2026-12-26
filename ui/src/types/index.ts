@@ -126,6 +126,8 @@ export interface InboxMessageDetail extends InboxMessageSummary {
   body_html: string | null
 }
 
+export type DeliveryMode = 'direct' | 'relay' | 'outbox'
+
 export interface InboxPage {
   mailbox: UserMailboxView | null
   items: InboxMessageSummary[]
@@ -133,6 +135,52 @@ export interface InboxPage {
   unread: number
   page: number
   size: number
+  delivery_mode: DeliveryMode
+  delivery_available: boolean
+}
+
+export type SentMessageStatus = 'pending' | 'outbox' | 'sent' | 'failed' | 'bounced'
+
+export interface SentMessageSummary {
+  id: number
+  mailbox_id: number
+  from_email: string
+  from_name: string | null
+  to_emails: string[]
+  cc_emails: string[]
+  bcc_emails: string[]
+  subject: string
+  preview: string
+  status: SentMessageStatus
+  error?: string | null
+  attempts: number
+  max_attempts: number
+  created_at: string | null
+  last_attempt_at: string | null
+  sent_at: string | null
+}
+
+export interface SentMessageDetail extends SentMessageSummary {
+  message_id: string | null
+  body_text: string
+  body_html: string | null
+}
+
+export interface SentPage {
+  items: SentMessageSummary[]
+  total: number
+  page: number
+  size: number
+  delivery_mode: DeliveryMode
+  delivery_available: boolean
+}
+
+export interface SendMailPayload {
+  to: string[]
+  cc?: string[]
+  bcc?: string[]
+  subject: string
+  body_text: string
 }
 
 export interface Profile {

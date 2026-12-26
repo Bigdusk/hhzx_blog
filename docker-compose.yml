@@ -47,11 +47,16 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: "${SMTP_FROM:-Hhzx Blog <no-reply@example.com>}"
       SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
-      # Inbound/mailbox policy is configured from the admin console and persisted in MySQL/k_v.
-      # Only container-internal wiring stays here.
+      # Pure-Rust mail system: external MTAs deliver directly to the Rust ESMTP listener on TCP/25.
+      # Mailbox policy / limits are stored in MySQL through the admin console.
       INBOUND_SMTP_BIND: 0.0.0.0
       INBOUND_SMTP_PORT: 2525
-      MTA_RUNTIME_FILE: /app/mta-runtime/runtime.json
+      INBOUND_SMTP_ENABLED: ${INBOUND_SMTP_ENABLED:-true}
+      INBOUND_SMTP_HOSTNAME: ${INBOUND_SMTP_HOSTNAME:-}
+      MAILBOX_DOMAIN: ${MAILBOX_DOMAIN:-}
+      MAIL_DIRECT_DELIVERY: ${MAIL_DIRECT_DELIVERY:-false}
+      MAIL_HOSTNAME: ${MAIL_HOSTNAME:-}
+      MAIL_DEFAULT_FROM: ${MAIL_DEFAULT_FROM:-}
       SEO_AUTO_SUBMIT: ${SEO_AUTO_SUBMIT:-true}
       INDEXNOW_ENABLED: ${INDEXNOW_ENABLED:-true}
       INDEXNOW_KEY: ${INDEXNOW_KEY:-}
@@ -72,40 +77,13 @@ services:
       RUST_LOG: hhzx_blog_api=info,tower_http=info
     volumes:
       - uploads:/app/uploads
-      - mta_runtime:/app/mta-runtime
     depends_on:
       mysql:
         condition: service_healthy
+    ports:
+      - "25:2525"
     expose:
       - "8888"
-      - "2525"
-
-  # Public MX front door. All mail-facing settings (enabled, hostname, size/recipient/timeout
-  # limits, STARTTLS mode and certificate/key) are edited in the admin console and published by
-  # the API to the shared mta_runtime volume. Postfix renders and hot-reloads its configuration
-  # from that file, then relays accepted mail to api:2525 (Rust inbound SMTP + inbox storage).
-  postfix:
-    build:
-      context: ./ops/postfix
-    restart: unless-stopped
-    environment:
-      MYSQL_HOST: mysql
-      MYSQL_PORT: "3306"
-      MYSQL_DB: hhzx_blog
-      MYSQL_USER: ${MYSQL_USER:-hhzx}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在根目录 .env 中设置 MYSQL_PASSWORD}
-      RELAY_HOST: api
-    ports:
-      - "25:25"
-    volumes:
-      - mta_runtime:/mta-runtime:ro
-      # TLS cert/key are normally uploaded in 后台 → 收信网关 and materialized here by the watcher.
-      - ./ops/postfix/tls:/etc/postfix/tls
-    depends_on:
-      mysql:
-        condition: service_healthy
-      api:
-        condition: service_started
 
   web:
     build:
@@ -119,4 +97,3 @@ services:
 volumes:
   mysql_data:
   uploads:
-  mta_runtime:

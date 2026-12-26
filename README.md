@@ -12,6 +12,15 @@
 - **评论与通知**：待审核评论不再提前入通知队列，审核通过后才通知；编辑已公开评论在开启审核时回到待审核；通知 worker 执行前复查文章/评论公开状态。订阅群发与评论邮件只写发件箱，由独立邮件 worker 兑换，慢 SMTP 不再阻塞通知/同步任务。
 - **反向代理与前端**：内置 Nginx 用 `$remote_addr` 覆盖 `X-Forwarded-For`，API 取最右侧代理追加值；Nginx 增加防点击劫持等安全头、代理 `/metrics` 并把请求体上限对齐到 20 MiB。前端修复文章编辑路由复用、自动保存伪恢复/历史恢复到未保存内容丢失、重复提交、过期响应覆盖、远程邮件图片自动加载等状态问题。
 
+## 纯 Rust 邮局系统（Postfix / Haraka 已移除）
+
+- **真实收信**：`api/src/services/inbound_mail.rs` 的 Rust ESMTP 服务直接监听 TCP 25（Compose 为 `25 → api:2525`），不再经过 Postfix 或 Haraka。`RCPT TO` 实时查询 `mailboxes` 表，只接收状态为 `active` 的真实用户邮箱，拒绝未知地址与开放中继；支持多收件人独立副本、点转义、体积/人数/超时限制、HELO/EHLO 与标准 `220/250/354/550/552` 响应。
+- **真实发信（Lettre）**：`api/src/services/outbound_mail.rs` 使用 Lettre 构造并发送 MIME 邮件，支持两种外部投递：配置 `SMTP_HOST` 走认证 SMTP 中继；或 `MAIL_DIRECT_DELIVERY=true` 时用 hickory-resolver 查询收件域 MX，由 Lettre 直投 MX 的 25 端口。发往本域有效用户的邮件直接写入对方 `mail_messages`，不经过外部网络。
+- **每用户网页邮局**：每个绑定 `mailboxes` 的账号都有 `我的收件箱` 与 `已发送`。`POST /api/inbox/send` 以当前登录用户绑定的邮箱作为唯一 `From` 发信；`GET /api/inbox/sent`、`GET/DELETE /api/inbox/sent/{id}`、`POST /api/inbox/sent/{id}/retry` 管理发件记录。发件状态包含 `pending/outbox/sent/failed/bounced`，后台 worker 自动重试临时失败。
+- **系统通知同源发信**：注册验证、找回密码、订阅通知等系统邮件也由 Lettre 发出：有 `SMTP_HOST` 走中继，否则 `MAIL_DIRECT_DELIVERY=true` 走 MX 直投，未启用外发通道时仅进入 Outbox。
+- **部署配置**：关键环境变量为 `MAILBOX_DOMAIN`、`MAIL_HOSTNAME`、`MAIL_DEFAULT_FROM`、`INBOUND_SMTP_ENABLED/BIND/PORT/HOSTNAME`、`MAIL_DIRECT_DELIVERY`、`SMTP_HOST/PORT/USERNAME/PASSWORD/STARTTLS`。生产机还需要 MX/A、SPF、DKIM、DMARC、PTR 记录以及可用的出站 TCP 25（或中继账号）。
+- **当前协议范围**：纯 Rust 入站端口 25 为明文 ESMTP（不提供 IMAP/POP3/SMTP Submission/STARTTLS/附件下载）；网页端收信、站内用户互发与 Lettre 外发均为真实邮件格式。大附件、病毒查杀和智能反垃圾不在当前范围。
+
 ## 界面预览
 
 以下截图均由 0.3 当前版本实际运行生成：使用显式演示数据并补充了文章、封面、评论、订阅与趋势统计。截图演示的是管理员在后台自定义为「海蓝」后的效果；**系统出厂默认主题色为「琥珀黄」`#d6a01c`**，首次安装、演示数据和空设置都会使用黄色主题。
@@ -205,6 +214,8 @@
 - **迁移与数据**：`V040Mailboxes` 幂等创建 `mailboxes` 表及 `address`、`user_id` 唯一索引和状态/域名索引；手工参考 `db/upgrade_v13.sql`，全新 MySQL 初始化脚本 `db/blog.sql` 同步包含新表与 `mailbox:manage` 权限。显式执行 `seed_demo` 时为演示管理员和普通用户各分配一个 `@hhzx.local` 邮箱；历史已存在账号不强制补发，管理员可为未分配用户创建并绑定。
 
 ### 1.14 真实对外收信：内置 Postfix 网关、后台动态配置与站内收件箱
+
+> 历史说明：本节描述旧版 Postfix 方案。当前版本已改为上面的「纯 Rust 邮局系统」，`ops/postfix` 与 Compose 的 `postfix` 服务已删除，邮件由 Rust ESMTP 与 Lettre 直接处理。
 
 - **内置 Postfix 网关（Docker Compose 默认启用）**：新增 `ops/postfix/` 镜像与 `postfix` 服务，Docker Compose 将宿主机 TCP `25` 映射到 `postfix:25`；API 的收信端口 `2525` 只在 Compose 内部网络暴露，不再直接发布到公网。完整链路为：**外部 MTA → 内置 Postfix:25（STARTTLS、实时校验域名/收件人）→ 内部 Rust 收信服务 `api:2525` → `mail_messages` → 我的收件箱**。
 - **Postfix 不写死任何邮件参数**：Postfix 不把域名、主机名、TLS、体积上限等固化在 Compose 环境变量或镜像里，而是由后端把后台保存的设置发布到共享命名卷 `mta_runtime` 的私有运行时文件 `/app/mta-runtime/runtime.json`（权限 0600）；Postfix 容器后台监听该文件，发现变化后重新渲染 `main.cf`/TLS/传输映射，执行 `postfix check` 并自动 `postfix reload`。API 重启后会在首次循环重新发布当前数据库设置；Postfix 启动时等待后端运行时文件就绪。

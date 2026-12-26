@@ -20,7 +20,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates gosu \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home appuser \
-    && mkdir -p /app/uploads /app/mta-runtime \
+    && mkdir -p /app/uploads \
     && chown -R appuser:appuser /app
 
 WORKDIR /app

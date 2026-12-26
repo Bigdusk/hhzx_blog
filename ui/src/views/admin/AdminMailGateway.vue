@@ -26,41 +26,19 @@ const form = reactive<{
   max_message_mb: number | null
   max_recipients: number | null
   timeout_secs: number | null
-  tls_mode: InboundTlsMode
-  tls_cert_pem: string
-  tls_key_pem: string
-  clear_tls: boolean
 }>({
   enabled: true,
   hostname: '',
   max_message_mb: 10,
   max_recipients: 25,
   timeout_secs: 60,
-  tls_mode: 'opportunistic',
-  tls_cert_pem: '',
-  tls_key_pem: '',
-  clear_tls: false,
 })
 
-const tlsModeOptions = [
-  { label: '机会性 STARTTLS（推荐）', value: 'opportunistic' },
-  { label: '强制 STARTTLS（拒绝明文投递）', value: 'mandatory' },
-  { label: '停用 TLS（仅明文，不推荐）', value: 'disabled' },
-]
-
-const tlsModeLabel = computed(() => {
-  if (!status.value) return loadError.value ? '状态未知' : '正在读取'
-  const mode = status.value.tls_mode
-  if (mode === 'mandatory') return '强制 STARTTLS'
-  if (mode === 'disabled') return 'TLS 已停用'
-  return '机会性 STARTTLS'
-})
-const tlsConfigured = computed(() => Boolean(status.value?.tls_cert_configured && status.value?.tls_key_configured))
 const mailboxDomain = computed(() => policy.value?.domain || 'example.com')
 const mxHost = computed(() => form.hostname.trim() || `mail.${mailboxDomain.value}`)
 const formDisabled = computed(() => saving.value || loading.value || loadError.value || !status.value)
 
-function normalizeTlsMode(value: string): InboundTlsMode {
+function normalizeTlsMode(value: string | null | undefined): InboundTlsMode {
   return value === 'mandatory' || value === 'disabled' ? value : 'opportunistic'
 }
 
@@ -70,10 +48,6 @@ function applySettings(settings: InboundSettingsView) {
   form.max_message_mb = settings.max_message_mb
   form.max_recipients = settings.max_recipients
   form.timeout_secs = settings.timeout_secs
-  form.tls_mode = normalizeTlsMode(settings.tls_mode)
-  form.tls_cert_pem = ''
-  form.tls_key_pem = ''
-  form.clear_tls = false
 }
 
 async function loadSettings() {
@@ -118,30 +92,24 @@ async function saveSettings() {
     message.warning('SMTP 会话超时需在 10 到 300 秒之间')
     return
   }
-  const cert = form.tls_cert_pem.trim()
-  const key = form.tls_key_pem.trim()
-  if (form.clear_tls && (cert || key)) {
-    message.warning('勾选清除证书时，请不要同时粘贴新的证书或私钥')
-    return
-  }
+
   const payload: InboundSettingsUpdate = {
     enabled: form.enabled,
     hostname,
     max_message_mb: form.max_message_mb,
     max_recipients: form.max_recipients,
     timeout_secs: form.timeout_secs,
-    tls_mode: form.tls_mode,
-    clear_tls: form.clear_tls,
+    // 当前端口 25 为明文 ESMTP 收信，页面不再编辑证书或 TLS 模式；后端更新契约仍要求
+    // tls_mode 字段，因此原样保留已加载的值，且不提交任何证书、私钥或 clear_tls。
+    tls_mode: normalizeTlsMode(status.value.tls_mode),
   }
-  if (cert) payload.tls_cert_pem = cert
-  if (key) payload.tls_key_pem = key
 
   saving.value = true
   try {
     const updated = await mailboxApi.updateInboundConfig(payload)
     status.value = updated
     applySettings(updated)
-    message.success('收信设置已保存，内置 Postfix 将在数秒内自动热重载')
+    message.success('收信设置已保存，内置 ESMTP 收信服务将立即应用新配置')
   } catch {
     // The HTTP interceptor displays server-side validation errors.
   } finally {
@@ -154,9 +122,9 @@ async function saveSettings() {
   <div class="admin-page gateway-page">
     <div class="page-head">
       <div>
-        <p class="eyebrow">BUILT-IN MTA</p>
+        <p class="eyebrow">BUILT-IN RUST MAIL</p>
         <h1>收信网关</h1>
-        <p>在这里配置内置 Postfix 与收信服务的全部邮件参数，保存后自动同步并热重载，无需编辑 <code>.env</code> 或重启容器。</p>
+        <p>在这里配置纯 Rust 内置 ESMTP 收信服务的收信开关、主机名与投递限制，外发邮件由 Lettre 负责；保存后服务立即应用新配置，无需编辑 <code>.env</code> 或重启 API 进程。</p>
       </div>
       <div class="head-actions">
         <n-button secondary @click="router.push('/admin/mailboxes')">
@@ -186,8 +154,8 @@ async function saveSettings() {
       <span class="hero-icon"><n-icon :size="28" :component="ServerOutline" /></span>
       <div class="hero-main">
         <span class="hero-caption">收信链路</span>
-        <strong>外部 MTA → Postfix:25（{{ tlsModeLabel }}） → 内置收信服务 → 我的收件箱</strong>
-        <small>Postfix 使用 MySQL 中的邮箱目录实时校验域名与收件地址，只转发到本站收件箱，不对外转发邮件。</small>
+        <strong>外部 MTA → 内置 ESMTP:25（明文） → 动态查询邮箱目录 → 我的收件箱</strong>
+        <small>纯 Rust 内置 ESMTP 收信服务在 25 端口接收外部邮件，实时查询邮箱目录校验域名与收件地址，只投递到本站收件箱，不对外转发；外发邮件由 Lettre 通过 MX 直投或 SMTP 中继发送。</small>
       </div>
       <div class="hero-badges">
         <span class="status-badge" :class="{ off: status && !status.enabled, unknown: !status }">
@@ -196,7 +164,7 @@ async function saveSettings() {
         </span>
         <span class="status-badge neutral">
           <n-icon :component="ShieldCheckmarkOutline" />
-          {{ !status ? 'TLS 状态未知' : tlsConfigured ? '自定义 TLS 证书' : '自动自签证书 / 无证书' }}
+          端口 25 明文 ESMTP
         </span>
       </div>
     </section>
@@ -213,7 +181,7 @@ async function saveSettings() {
           <div class="switch-card">
             <div>
               <strong>启用真实对外收信</strong>
-              <small>关闭后 Rust 收信监听停止，Postfix 拒收外部收件；重新开启约数秒内恢复。邮箱地址本身不会被删除。</small>
+              <small>关闭后纯 Rust 内置 ESMTP 收信服务停止监听 25 端口并拒收外部邮件；重新开启后立即恢复收信。邮箱地址本身不会被删除。</small>
             </div>
             <n-switch v-model:value="form.enabled" :disabled="formDisabled" />
           </div>
@@ -226,7 +194,7 @@ async function saveSettings() {
               placeholder="mail.example.com"
               :disabled="formDisabled"
             />
-            <p class="field-hint">用于 Postfix 的 SMTP 欢迎语、Received 头、TLS 主机名校验和自签证书 CN/SAN；请填写 MX 记录指向的完整域名。</p>
+            <p class="field-hint">用于内置 ESMTP 收信服务的欢迎语与邮件 Received 头；请填写 MX 记录指向的完整域名，例如 <code>mail.example.com</code>。</p>
           </div>
         </section>
 
@@ -244,7 +212,7 @@ async function saveSettings() {
                 <n-input-number v-model:value="form.max_message_mb" :min="1" :max="50" :disabled="formDisabled" style="width: 150px" />
                 <span>MB</span>
               </div>
-              <small>允许 1–50 MB；Postfix 与收信服务同时执行限制，超限返回 552 且不入库。</small>
+              <small>允许 1–50 MB；内置 ESMTP 收信服务按此限制校验邮件体积，超限返回 552 且不入库。</small>
             </div>
             <div class="limit-card">
               <label>单封邮件最多收件人</label>
@@ -260,7 +228,7 @@ async function saveSettings() {
                 <n-input-number v-model:value="form.timeout_secs" :min="10" :max="300" :disabled="formDisabled" style="width: 150px" />
                 <span>秒</span>
               </div>
-              <small>允许 10–300 秒；同时应用于收信服务连接读取与 Postfix 的 smtpd 超时。</small>
+              <small>允许 10–300 秒；应用于内置 ESMTP 收信服务的连接读取与会话超时。</small>
             </div>
           </div>
         </section>
@@ -269,61 +237,17 @@ async function saveSettings() {
           <div class="panel-heading">
             <div>
               <p class="eyebrow">TRANSPORT SECURITY</p>
-              <h2>STARTTLS 与证书</h2>
+              <h2>传输加密说明</h2>
             </div>
             <div class="cert-flags">
-              <n-tag size="small" :bordered="false" :type="status?.tls_cert_configured ? 'success' : 'default'">
-                证书：{{ status?.tls_cert_configured ? '已配置' : '未配置' }}
-              </n-tag>
-              <n-tag size="small" :bordered="false" :type="status?.tls_key_configured ? 'success' : 'default'">
-                私钥：{{ status?.tls_key_configured ? '已配置' : '未配置' }}
-              </n-tag>
+              <n-tag size="small" :bordered="false" type="warning">端口 25 明文 ESMTP</n-tag>
+              <n-tag size="small" :bordered="false">TLS：后续能力</n-tag>
             </div>
           </div>
-          <div class="field-block">
-            <label for="mta-tls-mode">TLS 模式</label>
-            <n-select id="mta-tls-mode" v-model:value="form.tls_mode" :options="tlsModeOptions" :disabled="formDisabled" />
-            <p class="field-hint">
-              <template v-if="form.tls_mode === 'opportunistic'">对外声明 STARTTLS，支持加密的发件服务器会自动升级加密；未启用 TLS 的发件方仍可明文投递。</template>
-              <template v-else-if="form.tls_mode === 'mandatory'">强制所有外部发件服务器使用 STARTTLS，明文投递会被拒绝。请确保已上传可信证书或接受自签证书带来的兼容性影响。</template>
-              <template v-else>不提供 STARTTLS，邮件以明文传输，仅建议在隔离测试环境使用。</template>
-            </p>
+          <div class="tls-notice" role="note">
+            <strong>当前版本端口25为明文ESMTP收信，TLS配置为后续能力。</strong>
+            <p>纯 Rust 内置 ESMTP 收信服务当前只提供明文 SMTP 会话，尚未实现 STARTTLS；本页不提供证书上传、TLS 模式选择或自签证书生成，保存设置时也不会改动已有证书数据。请在网络层保护 MTA 到本服务的链路，并等待后续版本提供传输加密配置能力。</p>
           </div>
-
-          <div class="tls-grid" :class="{ muted: form.tls_mode === 'disabled' || form.clear_tls }">
-            <div class="field-block">
-              <label for="mta-cert">TLS 证书链（PEM）</label>
-              <n-input
-                id="mta-cert"
-                v-model:value="form.tls_cert_pem"
-                type="textarea"
-                :autosize="{ minRows: 4, maxRows: 7 }"
-                :disabled="formDisabled || form.tls_mode === 'disabled' || form.clear_tls"
-                :placeholder="status?.tls_cert_configured ? '已配置，留空保持不变；粘贴新证书可替换' : '-----BEGIN CERTIFICATE----- …（留空则自动生成自签证书）'"
-              />
-              <small>支持完整证书链，例如 Let's Encrypt 的 fullchain.pem 内容。保存后不会在页面回显。</small>
-            </div>
-            <div class="field-block">
-              <label for="mta-key">TLS 私钥（PEM）</label>
-              <n-input
-                id="mta-key"
-                v-model:value="form.tls_key_pem"
-                type="textarea"
-                :autosize="{ minRows: 4, maxRows: 7 }"
-                :disabled="formDisabled || form.tls_mode === 'disabled' || form.clear_tls"
-                :placeholder="status?.tls_key_configured ? '已配置，留空保持不变；粘贴新私钥可替换' : '-----BEGIN PRIVATE KEY----- …（不会回显）'"
-              />
-              <small>私钥仅保存到受保护的数据库设置和共享运行时文件，接口只返回「已配置」标记，绝不回显内容。</small>
-            </div>
-          </div>
-          <div v-if="tlsConfigured" class="clear-tls-row">
-            <n-checkbox v-model:checked="form.clear_tls" :disabled="formDisabled">
-              清除后台保存的证书与私钥，恢复为按主机名自动生成的自签证书
-            </n-checkbox>
-          </div>
-          <p v-if="!tlsConfigured && form.tls_mode !== 'disabled'" class="field-hint tls-fallback">
-            当前未上传证书：保存后内置 Postfix 会为 <code>{{ mxHost }}</code> 自动生成自签证书并启用 STARTTLS。生产环境建议上传受信任的证书链与私钥。
-          </p>
         </section>
       </div>
 
@@ -331,11 +255,11 @@ async function saveSettings() {
         <section class="admin-panel guide-panel">
           <p class="eyebrow">DNS &amp; NETWORK</p>
           <h2>上线检查清单</h2>
-          <p class="guide-intro">邮件域名在「邮箱管理 → 注册自动分配规则」中设置；以下记录由收信网关配置自动生成，保存后请到域名服务商处配置。</p>
+          <p class="guide-intro">邮件域名在「邮箱管理 → 注册自动分配规则」中设置；以下记录由收信网关配置生成，保存后请到域名服务商处配置。</p>
           <div class="dns-record">
             <span>MX 记录</span>
             <code>{{ mailboxDomain }} → {{ mxHost }}（优先级 10）</code>
-            <small>把该域名的外部邮件交给内置 Postfix。</small>
+            <small>把该域名的外部邮件交给纯 Rust 内置 ESMTP 收信服务。</small>
           </div>
           <div class="dns-record">
             <span>A / AAAA 记录</span>
@@ -344,16 +268,16 @@ async function saveSettings() {
           </div>
           <div class="dns-record">
             <span>公网入站端口</span>
-            <code>TCP 25 → postfix:25</code>
-            <small>Docker Compose 默认把宿主机 25 端口映射到内置 Postfix；还需在防火墙/安全组放行。宿主机 25 被占用时可使用 Compose 覆盖文件调整映射。</small>
+            <code>TCP 25 → 内置 ESMTP 收信服务</code>
+            <small>内置 ESMTP 收信服务由纯 Rust 实现并直接监听 25 端口；请在防火墙与安全组放行，若通过容器部署还需把宿主机 25 端口映射到服务的监听端口。</small>
           </div>
           <div class="dns-record">
             <span>发信与收信分离</span>
-            <small>这里只配置外部 → 站内的收信。验证码、找回密码、订阅通知等站内发信仍使用「站点设置」对应的出站 SMTP 配置。</small>
+            <small>这里只配置外部 → 站内的收信。外发邮件由 Lettre 负责（后端可配置 MX 直投或 SMTP 中继），本页不配置外发通道；验证码、找回密码、订阅通知等系统邮件同样按后端发信配置发送。</small>
           </div>
           <div class="sync-note">
             <n-icon :size="18" :component="ShieldCheckmarkOutline" />
-            <span>保存后约 2–5 秒同步到 Postfix 并自动重载；新邮箱、停用邮箱由 Postfix 直接查询 MySQL 实时生效。</span>
+            <span>保存后收信服务立即应用新配置，无需重启 API 进程；新邮箱、停用邮箱由内置 ESMTP 收信服务动态查询邮箱目录实时生效。</span>
           </div>
         </section>
       </aside>
@@ -492,11 +416,7 @@ async function saveSettings() {
   white-space: nowrap;
 }
 
-.status-badge.off {
-  color: var(--muted);
-  background: var(--surface-soft);
-}
-
+.status-badge.off,
 .status-badge.unknown {
   color: var(--muted);
   background: var(--surface-soft);
@@ -579,14 +499,6 @@ async function saveSettings() {
   line-height: 1.7;
 }
 
-.field-hint.tls-fallback {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 11px;
-  background: var(--surface-soft);
-}
-
 .limits-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -624,23 +536,27 @@ async function saveSettings() {
   flex-wrap: wrap;
 }
 
-.tls-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
-  margin-top: 16px;
+.tls-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 42%, var(--line-strong));
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
 }
 
-.tls-grid.muted {
-  opacity: 0.62;
+.tls-notice strong {
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.55;
 }
 
-.clear-tls-row {
-  margin-top: 14px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 11px;
-  background: var(--surface-soft);
+.tls-notice p {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.75;
 }
 
 .gateway-aside {
@@ -741,8 +657,7 @@ async function saveSettings() {
     padding-left: 70px;
   }
 
-  .limits-grid,
-  .tls-grid {
+  .limits-grid {
     grid-template-columns: 1fr;
   }
 }

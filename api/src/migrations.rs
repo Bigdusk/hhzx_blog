@@ -20,6 +20,7 @@ impl MigratorTrait for Migrator {
             Box::new(V039ContentSync),
             Box::new(V040Mailboxes),
             Box::new(V041InboundMail),
+            Box::new(V042OutboundMail),
         ]
     }
 }
@@ -913,6 +914,117 @@ impl MigrationTrait for V041InboundMail {
             "mail_messages",
             &["mailbox_id", "read_at"],
             "idx_mail_messages_mailbox_read",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Ok(())
+    }
+}
+
+struct V042OutboundMail;
+
+impl MigrationName for V042OutboundMail {
+    fn name(&self) -> &str {
+        "v042_outbound_mail"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for V042OutboundMail {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        if !manager.has_table("mail_sent_messages").await? {
+            manager
+                .create_table(
+                    Table::create()
+                        .table(Alias::new("mail_sent_messages"))
+                        .if_not_exists()
+                        .col(id_column())
+                        .col(
+                            ColumnDef::new(Alias::new("mailbox_id"))
+                                .big_integer()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("from_email"))
+                                .string_len(320)
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("from_name"))
+                                .string_len(255)
+                                .null(),
+                        )
+                        .col(ColumnDef::new(Alias::new("to_emails")).text().not_null())
+                        .col(ColumnDef::new(Alias::new("cc_emails")).text().not_null())
+                        .col(ColumnDef::new(Alias::new("bcc_emails")).text().not_null())
+                        .col(
+                            ColumnDef::new(Alias::new("subject"))
+                                .string_len(500)
+                                .not_null(),
+                        )
+                        .col(ColumnDef::new(Alias::new("body_text")).text().not_null())
+                        .col(ColumnDef::new(Alias::new("body_html")).text().null())
+                        .col(
+                            ColumnDef::new(Alias::new("message_id"))
+                                .string_len(255)
+                                .null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("status"))
+                                .string_len(40)
+                                .not_null()
+                                .default("pending"),
+                        )
+                        .col(ColumnDef::new(Alias::new("error")).text().null())
+                        .col(
+                            ColumnDef::new(Alias::new("attempts"))
+                                .integer()
+                                .not_null()
+                                .default(0),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("max_attempts"))
+                                .integer()
+                                .not_null()
+                                .default(5),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("next_attempt_at"))
+                                .date_time()
+                                .null(),
+                        )
+                        .col(
+                            ColumnDef::new(Alias::new("last_attempt_at"))
+                                .date_time()
+                                .null(),
+                        )
+                        .col(ColumnDef::new(Alias::new("sent_at")).date_time().null())
+                        .col(
+                            ColumnDef::new(Alias::new("local_delivered"))
+                                .boolean()
+                                .not_null()
+                                .default(false),
+                        )
+                        .col(ColumnDef::new(Alias::new("created_at")).date_time().null())
+                        .to_owned(),
+                )
+                .await?;
+        }
+        add_composite_index(
+            manager,
+            "mail_sent_messages",
+            &["mailbox_id", "created_at"],
+            "idx_mail_sent_mailbox_time",
+        )
+        .await?;
+        add_normal_index(
+            manager,
+            "mail_sent_messages",
+            "status",
+            "idx_mail_sent_status",
         )
         .await?;
         Ok(())

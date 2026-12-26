@@ -93,6 +93,10 @@ test('inbound email is stored and readable in the sanitized inbox views', async 
   await page.goto('/admin/inbox')
   await expect(page.locator('.inbox-page h1')).toHaveText('我的收件箱')
   await expect(page.locator('.inbox-banner')).toContainText('hhzx@hhzx.local')
+  await expect(page.locator('.inbox-banner')).toContainText('投递模式')
+  await expect(page.getByRole('tab', { name: '收件箱', exact: true })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('tab', { name: '已发送', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '写邮件', exact: true })).toBeVisible()
 
   // Only search by the unique subject so other test messages cannot interfere.
   const search = page.getByPlaceholder('搜索发件人、主题、摘要或正文')
@@ -153,6 +157,191 @@ test('admin mailbox row opens the administrator inbox scope for that address', a
   await page.waitForURL('**/admin/inbox?mailbox_id=*')
   await expect(page.locator('.inbox-page h1')).toHaveText('邮箱收件箱')
   await expect(page.locator('.inbox-banner')).toContainText('hhzx@hhzx.local')
+  await expect(page.locator('.inbox-banner')).toContainText('投递模式')
   await expect(page.locator('.inbox-page')).toContainText('管理员正在查看')
   await expect(page.getByRole('button', { name: '返回邮箱管理' })).toBeVisible()
+  // The admin mint scope stays read-only for someone else's mailbox: no own Sent folder, no compose.
+  await expect(page.locator('.inbox-page [role="tab"]')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '写邮件', exact: true })).toHaveCount(0)
+  await expect(page.locator('.inbox-page')).not.toContainText('已发送文件夹')
+})
+
+test('a signed-in user can compose mail and manage the Sent folder', async ({ page, request }) => {
+  const token = await adminToken(request)
+  const headers = { authorization: `Bearer ${token}` }
+  const suffix = Date.now().toString(36)
+  const meResponse = await request.get(`${API}/api/inbox/messages?page=1&size=1`, { headers })
+  expect(meResponse.ok()).toBeTruthy()
+  const meData = (await meResponse.json()).data
+  const address = meData.mailbox.address as string
+  const deliveryMode = meData.delivery_mode as 'direct' | 'relay' | 'outbox'
+
+  await page.addInitScript((value) => localStorage.setItem('hhzx_blog_token', value), token)
+  await page.goto('/admin/inbox')
+
+  await expect(page.locator('.inbox-page h1')).toHaveText('我的收件箱')
+  const banner = page.locator('.inbox-banner')
+  await expect(banner).toContainText(address)
+  await expect(banner).toContainText('投递模式')
+  await expect(banner).toContainText(
+    deliveryMode === 'relay' ? 'SMTP中继' : deliveryMode === 'direct' ? 'Lettre MX直投' : '仅记录',
+  )
+  await expect(page.getByRole('tab', { name: '收件箱', exact: true })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByRole('tab', { name: '已发送', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '写邮件', exact: true })).toBeVisible()
+
+  const composeModal = page.locator('.n-modal').filter({ has: page.locator('.compose-body') })
+  const sentDetailModal = page.locator('.n-modal').filter({ has: page.locator('.sent-detail') })
+
+  // Send to self: local delivery succeeds in every delivery mode.
+  const localSubject = `E2E Local Compose ${suffix}`
+  const localBody = `Hello from the compose window ${suffix}.`
+  await page.getByRole('button', { name: '写邮件', exact: true }).click()
+  await expect(composeModal).toBeVisible()
+  await composeModal.getByLabel('收件人', { exact: true }).fill(address)
+  await composeModal.getByLabel('抄送', { exact: true }).fill('')
+  await composeModal.getByLabel('密送', { exact: true }).fill('')
+  await composeModal.getByLabel('主题', { exact: true }).fill(localSubject)
+  await composeModal.getByLabel('正文', { exact: true }).fill(localBody)
+  await composeModal.getByRole('button', { name: '发送', exact: true }).click()
+
+  await expect(composeModal.locator('.compose-result')).toContainText('已发送')
+  await expect(composeModal.locator('.compose-result')).toContainText(localSubject)
+  await expect(composeModal.locator('.compose-result')).not.toContainText('服务器未配置外发通道')
+  await composeModal.getByRole('button', { name: '关闭', exact: true }).click()
+  await expect(composeModal).toBeHidden()
+
+  // Sending switched to the Sent tab and refreshed the list in the background.
+  await expect(page.getByRole('tab', { name: '已发送', exact: true })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.locator('.send-result-banner')).toContainText('已发送')
+  await expect(page.locator('.send-result-banner')).toContainText(localSubject)
+
+  const sentRow = page.locator('.n-data-table-tr').filter({ hasText: localSubject })
+  await expect(sentRow).toBeVisible()
+  await expect(sentRow).toContainText(address)
+  await expect(sentRow).toContainText('已发送')
+  await expect(sentRow.getByRole('button', { name: '重试', exact: true })).toHaveCount(0)
+
+  // View detail: from / to / cc / bcc, status and body are all displayed.
+  await sentRow.getByRole('button', { name: '查看详情', exact: true }).click()
+  await expect(sentDetailModal).toBeVisible()
+  await expect(sentDetailModal).toContainText(localSubject)
+  await expect(sentDetailModal).toContainText(address)
+  await expect(sentDetailModal).toContainText('发件人')
+  await expect(sentDetailModal).toContainText('收件人')
+  await expect(sentDetailModal).toContainText('抄送')
+  await expect(sentDetailModal).toContainText('密送')
+  await expect(sentDetailModal).toContainText('状态')
+  await expect(sentDetailModal).toContainText('已发送')
+  await expect(sentDetailModal.locator('.mail-text-body')).toContainText(localBody)
+  await sentDetailModal.getByRole('button', { name: '关闭', exact: true }).click()
+  await expect(sentDetailModal).toBeHidden()
+
+  // Delete the sent record through the confirmation dialog.
+  await sentRow.getByRole('button', { name: '删除', exact: true }).click()
+  const confirm = page.locator('.n-dialog').filter({ hasText: '删除发件记录' })
+  await expect(confirm).toBeVisible()
+  await confirm.getByRole('button', { name: '确认删除' }).click()
+  await expect(confirm).toBeHidden()
+  await expect(sentRow).toHaveCount(0)
+
+  // Sending to self also stores a copy in the inbox; remove it so repeated runs stay tidy.
+  const cleanup = await request.get(
+    `${API}/api/inbox/messages?page=1&size=10&keyword=${encodeURIComponent(localSubject)}`,
+    { headers },
+  )
+  if (cleanup.ok()) {
+    const cleanupData = (await cleanup.json()).data
+    for (const item of cleanupData.items as Array<{ id: number }>) {
+      await request.delete(`${API}/api/inbox/messages/${item.id}`, { headers })
+    }
+  }
+
+  // Outbox-only deployments: external recipients are recorded, flagged and retryable.
+  if (deliveryMode === 'outbox') {
+    const externalSubject = `E2E Outbox Compose ${suffix}`
+    const to1 = `e2e-to1-${suffix}@example.com`
+    const to2 = `e2e-to2-${suffix}@example.org`
+    const cc1 = `e2e-cc1-${suffix}@example.net`
+    const cc2 = `e2e-cc2-${suffix}@example.net`
+    const bcc1 = `e2e-bcc1-${suffix}@example.com`
+    const bcc2 = `e2e-bcc2-${suffix}@example.com`
+
+    await page.getByRole('button', { name: '写邮件', exact: true }).click()
+    await expect(composeModal).toBeVisible()
+    await composeModal.getByLabel('收件人', { exact: true }).fill(`${to1}, ${to2}`)
+    await composeModal.getByLabel('抄送', { exact: true }).fill(`${cc1}; ${cc2}`)
+    await composeModal.getByLabel('密送', { exact: true }).fill(`${bcc1} ${bcc2}`)
+    await composeModal.getByLabel('主题', { exact: true }).fill(externalSubject)
+    await composeModal.getByLabel('正文', { exact: true }).fill('Outbox-only delivery check.')
+    await composeModal.getByRole('button', { name: '发送', exact: true }).click()
+
+    const outboxResult = composeModal.locator('.compose-result')
+    await expect(outboxResult).toContainText('已写入发件箱/待投递')
+    await expect(outboxResult).toContainText('服务器未配置外发通道')
+    await expect(outboxResult).toContainText('仅本站用户可收到')
+    await expect(outboxResult).toContainText(to1)
+    await expect(outboxResult).toContainText(cc1)
+    await expect(outboxResult).toContainText(bcc1)
+    await composeModal.getByRole('button', { name: '关闭', exact: true }).click()
+    await expect(composeModal).toBeHidden()
+
+    await expect(page.locator('.send-result-banner')).toContainText('已写入发件箱/待投递')
+    await expect(page.locator('.send-result-banner')).toContainText('服务器未配置外发通道')
+    await expect(page.locator('.outbox-hint')).toContainText('服务器未配置外发通道')
+
+    const outboxRow = page.locator('.n-data-table-tr').filter({ hasText: externalSubject })
+    await expect(outboxRow).toBeVisible()
+    await expect(outboxRow).toContainText('已写入发件箱/待投递')
+    await expect(outboxRow).toContainText(to1)
+    await expect(outboxRow.getByRole('button', { name: '重试', exact: true })).toBeVisible()
+
+    // The backend stores the parsed arrays for every recipient field.
+    const sentResponse = await request.get(
+      `${API}/api/inbox/sent?page=1&size=20&keyword=${encodeURIComponent(externalSubject)}`,
+      { headers },
+    )
+    expect(sentResponse.ok()).toBeTruthy()
+    const sentRecord = ((await sentResponse.json()).data.items as Array<Record<string, unknown>>).find(
+      (item) => item.subject === externalSubject,
+    )
+    expect(sentRecord).toBeTruthy()
+    expect(sentRecord?.status).toBe('outbox')
+    expect(sentRecord?.to_emails).toEqual([to1, to2])
+    expect(sentRecord?.cc_emails).toEqual([cc1, cc2])
+    expect(sentRecord?.bcc_emails).toEqual([bcc1, bcc2])
+
+    // Detail shows all recipient fields and the outbox explanation.
+    await outboxRow.getByRole('button', { name: '查看详情', exact: true }).click()
+    await expect(sentDetailModal).toBeVisible()
+    await expect(sentDetailModal).toContainText(externalSubject)
+    await expect(sentDetailModal).toContainText(to1)
+    await expect(sentDetailModal).toContainText(to2)
+    await expect(sentDetailModal).toContainText(cc1)
+    await expect(sentDetailModal).toContainText(bcc1)
+    await expect(sentDetailModal).toContainText('已写入发件箱/待投递')
+    await expect(sentDetailModal).toContainText('服务器未配置外发通道，仅本站用户可收到')
+    await expect(sentDetailModal.locator('.mail-text-body')).toContainText('Outbox-only delivery check.')
+    await sentDetailModal.getByRole('button', { name: '关闭', exact: true }).click()
+    await expect(sentDetailModal).toBeHidden()
+
+    // Retrying without a channel is refused by the server and the reason is shown to the user.
+    await outboxRow.getByRole('button', { name: '重试', exact: true }).click()
+    await expect(page.locator('.n-message').last()).toContainText('尚未配置外发通道')
+    await expect(outboxRow).toContainText('已写入发件箱/待投递')
+
+    // Delete the outbox record and confirm it disappears from the UI and the API.
+    await outboxRow.getByRole('button', { name: '删除', exact: true }).click()
+    const outboxConfirm = page.locator('.n-dialog').filter({ hasText: '删除发件记录' })
+    await expect(outboxConfirm).toBeVisible()
+    await outboxConfirm.getByRole('button', { name: '确认删除' }).click()
+    await expect(outboxConfirm).toBeHidden()
+    await expect(outboxRow).toHaveCount(0)
+    const afterDelete = await request.get(
+      `${API}/api/inbox/sent?page=1&size=20&keyword=${encodeURIComponent(externalSubject)}`,
+      { headers },
+    )
+    expect(afterDelete.ok()).toBeTruthy()
+    expect((await afterDelete.json()).data.total).toBe(0)
+  }
 })

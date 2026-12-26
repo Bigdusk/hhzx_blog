@@ -87,6 +87,10 @@ test('admin mailbox page creates, searches, edits, toggles and deletes an unboun
   await expect(page.locator('.mailbox-stats')).toContainText('未绑定用户')
   await expect(page.locator('.n-data-table')).toContainText('hhzx@hhzx.local')
   await expect(page.locator('.n-data-table')).toContainText('注册自动分配')
+  // Mailbox management points at the pure Rust ESMTP inbound service and Lettre outbound delivery.
+  const configNote = page.locator('.config-note')
+  await expect(configNote).toContainText('纯 Rust 内置 ESMTP 收信服务（端口 25，动态查询邮箱目录）')
+  await expect(configNote).toContainText('外发邮件由 Lettre 负责投递')
 
   await page.locator('.head-actions').getByRole('button', { name: '创建邮箱' }).click()
   let modal = page.locator('.n-modal').filter({ hasText: '创建邮箱地址' })

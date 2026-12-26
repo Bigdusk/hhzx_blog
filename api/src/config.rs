@@ -124,6 +124,18 @@ pub struct Config {
     pub media_public_url: Option<String>,
     pub mailbox: MailboxConfig,
     pub inbound_smtp: InboundSmtpConfig,
+    /// When true (and SMTP_HOST relay is not configured), outbound mail is delivered directly to
+    /// each recipient domain's MX using Lettre. Cloud hosts that block outbound TCP/25 should keep
+    /// this false and configure an authenticated SMTP relay instead.
+    pub mail_direct_delivery: bool,
+    /// Destination port for direct MX delivery. 25 in production; tests may point it at a mock MX.
+    pub mail_direct_smtp_port: u16,
+    /// Optional fixed host for direct delivery (testing or a controlled smart-host route).
+    pub mail_direct_mx_override: Option<String>,
+    /// Hostname used in EHLO/Message-ID and default sender addresses for the built-in mail system.
+    pub mail_hostname: String,
+    /// Default From header for system mail when no SMTP relay sender address is configured.
+    pub mail_default_from: String,
     /// Shared file where the API publishes admin-editable MTA settings for the bundled Postfix
     /// watcher. `None` disables file publishing (useful for tests and standalone API runs).
     pub mta_runtime_file: Option<PathBuf>,
@@ -384,6 +396,28 @@ impl Config {
             max_recipients: inbound_max_recipients,
             timeout_secs: inbound_timeout_secs,
         };
+        let mail_direct_delivery = env_bool("MAIL_DIRECT_DELIVERY", false)?;
+        let mail_direct_smtp_port = env::var("MAIL_DIRECT_SMTP_PORT")
+            .unwrap_or_else(|_| "25".to_string())
+            .parse::<u16>()
+            .context("MAIL_DIRECT_SMTP_PORT 必须是合法端口号")?;
+        if mail_direct_smtp_port == 0 {
+            bail!("MAIL_DIRECT_SMTP_PORT 必须在 1 到 65535 之间");
+        }
+        let mail_direct_mx_override = env::var("MAIL_DIRECT_MX_OVERRIDE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let mail_hostname = env::var("MAIL_HOSTNAME")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| inbound_smtp.hostname.clone());
+        let mail_default_from = env::var("MAIL_DEFAULT_FROM")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("Hhzx Blog <no-reply@{}>", mailbox.domain));
         let auto_submit = env_bool("SEO_AUTO_SUBMIT", true)?;
         let indexnow_enabled = env_bool("INDEXNOW_ENABLED", true)?;
         let indexnow_key = match env::var("INDEXNOW_KEY")
@@ -541,6 +575,11 @@ impl Config {
             media_public_url,
             mailbox,
             inbound_smtp,
+            mail_direct_delivery,
+            mail_direct_smtp_port,
+            mail_direct_mx_override,
+            mail_hostname,
+            mail_default_from,
             mta_runtime_file,
             setup_token,
         })
